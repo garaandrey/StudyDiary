@@ -1,0 +1,20 @@
+# Окружение и кэш Python
+.venv
+venv
+__pycache__
+.py[cod]
+
+# Сборка PyInstaller
+build
+dist
+.exe
+
+# Локальные данные, база и секреты
+local_data
+.db
+.sqlite
+.env
+
+# Настройки редакторов
+.vscode
+.idea
