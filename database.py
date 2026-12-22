@@ -283,8 +283,15 @@ def get_backgrounds_dir() -> Path:
     return bg_dir
 
 
+def get_chat_media_dir() -> Path:
+    chat_dir = get_local_data_dir() / "chat_media"
+    chat_dir.mkdir(parents=True, exist_ok=True)
+    return chat_dir
+
+
 AVATARS_DIR = get_avatars_dir()
 BACKGROUNDS_DIR = get_backgrounds_dir()
+CHAT_MEDIA_DIR = get_chat_media_dir()
 
 # -----------------------------------------------------------------------------
 # Справочные константы: 11 предметов 7 класса (без физ-ры, труда, ИЗО, музыки)
@@ -749,6 +756,8 @@ class StudyDatabase:
             return get_avatars_dir()
         if kind == "backgrounds":
             return get_backgrounds_dir()
+        if kind == "chat_media":
+            return get_chat_media_dir()
         raise ValueError(f"Неизвестный тип медиафайлов: {kind}")
 
     def list_remote_media(self, kind: str) -> list[dict[str, Any]]:
@@ -1449,4 +1458,219 @@ class StudyDatabase:
             for r in rows:
                 writer.writerow([r.get(h, "") for h in headers])
         return len(rows)
+
+    # ------------------------------------------------------------------
+    # Семейный чат со скриншотами (синхронизация + локальный кэш)
+    # ------------------------------------------------------------------
+
+    def upload_chat_image(self, local_path: str | Path) -> str:
+        """Загружает файл картинки/скриншота в /api/chat/upload и кэширует локально."""
+        src = Path(local_path)
+        if not src.is_file():
+            raise ValueError(f"Файл изображения не найден: {src}")
+        with src.open("rb") as fh:
+            data = self._request(
+                "POST",
+                "/api/chat/upload",
+                files={"file": (src.name, fh, "application/octet-stream")},
+            )
+        filename = str(data["filename"])
+        cache_dir = self._get_media_cache_dir("chat_media")
+        cache_path = cache_dir / filename
+        try:
+            if not cache_path.is_file() or src.resolve() != cache_path.resolve():
+                shutil.copy2(src, cache_path)
+        except Exception:
+            pass
+        return filename
+
+    def upload_chat_image_bytes(self, raw_bytes: bytes, filename: str = "screenshot.png") -> str:
+        """Загружает байты скриншота (например, из Ctrl+V) в /api/chat/upload и кэширует локально."""
+        if not raw_bytes:
+            raise ValueError("Изображение пусто.")
+        data = self._request(
+            "POST",
+            "/api/chat/upload",
+            files={"file": (filename, raw_bytes, "application/octet-stream")},
+        )
+        remote_name = str(data["filename"])
+        cache_dir = self._get_media_cache_dir("chat_media")
+        cache_path = cache_dir / remote_name
+        if not cache_path.is_file():
+            tmp_file = cache_dir / f".{remote_name}.{secrets.token_hex(4)}.tmp"
+            try:
+                tmp_file.write_bytes(raw_bytes)
+                os.replace(tmp_file, cache_path)
+            finally:
+                if tmp_file.exists():
+                    try:
+                        tmp_file.unlink()
+                    except OSError:
+                        pass
+        return remote_name
+
+    def ensure_chat_media_cached(self, filename: Optional[str]) -> str:
+        """Скачивает картинку чата с сервера в local_data/chat_media при отсутствии в локальном кэше."""
+        safe_name = _extract_media_filename(filename)
+        if not safe_name:
+            return ""
+        cache_dir = self._get_media_cache_dir("chat_media")
+        local_file = cache_dir / safe_name
+        if local_file.is_file() and local_file.stat().st_size > 0:
+            return str(local_file)
+
+        resp = self._request(
+            "GET",
+            f"/api/chat/media/{quote(safe_name, safe='')}",
+            expect_json=False,
+            allow_404=True,
+        )
+        if resp is None:
+            return ""
+
+        tmp_file = cache_dir / f".{safe_name}.{secrets.token_hex(4)}.tmp"
+        try:
+            tmp_file.write_bytes(resp.content)
+            os.replace(tmp_file, local_file)
+        finally:
+            if tmp_file.exists():
+                try:
+                    tmp_file.unlink()
+                except OSError:
+                    pass
+        return str(local_file)
+
+    def get_chat_messages(
+        self,
+        role: str = "student",
+        limit: int = 100,
+        cache_media: bool = True,
+    ) -> dict[str, Any]:
+        """Возвращает последние сообщения чата и число непрочитанных для указанной роли."""
+        data = dict(
+            self._request(
+                "GET",
+                "/api/chat/messages",
+                params={"role": role, "limit": int(limit)},
+            )
+            or {"messages": [], "unread_count": 0, "latest_id": 0}
+        )
+        msgs = list(data.get("messages") or [])
+        if cache_media:
+            for m in msgs:
+                img_name = str(m.get("image_filename") or "").strip()
+                m["image_local_path"] = self.ensure_chat_media_cached(img_name) if img_name else ""
+        data["messages"] = msgs
+        data["unread_count"] = int(data.get("unread_count") or 0)
+        data["latest_id"] = int(data.get("latest_id") or 0)
+        return data
+
+    def send_chat_message(
+        self,
+        sender_role: str,
+        text: str = "",
+        image_path: Optional[str] = None,
+        image_bytes: Optional[bytes] = None,
+        image_name: str = "screenshot.png",
+        sender_name: str = "",
+    ) -> dict[str, Any]:
+        """Отправляет текстовое сообщение и/или картинку (файлом или байтами) в семейный чат."""
+        remote_img = ""
+        if image_bytes:
+            remote_img = self.upload_chat_image_bytes(image_bytes, filename=image_name)
+        elif image_path:
+            candidate = Path(str(image_path))
+            if candidate.is_file():
+                remote_img = self.upload_chat_image(candidate)
+            else:
+                remote_img = _extract_media_filename(image_path)
+
+        msg = dict(
+            self._request(
+                "POST",
+                "/api/chat/messages",
+                json_body={
+                    "sender_role": sender_role,
+                    "sender_name": sender_name,
+                    "text": text,
+                    "image_filename": remote_img,
+                },
+            )
+            or {}
+        )
+        if msg.get("image_filename"):
+            msg["image_local_path"] = self.ensure_chat_media_cached(str(msg["image_filename"]))
+        else:
+            msg["image_local_path"] = ""
+        return msg
+
+    def mark_chat_read(self, role: str = "student", up_to_id: Optional[int] = None) -> dict[str, Any]:
+        """Отмечает сообщения прочитанными для указанной роли ('student' или 'parents')."""
+        return dict(
+            self._request(
+                "POST",
+                "/api/chat/read",
+                json_body={
+                    "role": role,
+                    "up_to_id": int(up_to_id) if up_to_id is not None else None,
+                },
+            )
+            or {"ok": True, "unread_count": 0}
+        )
+
+    # ------------------------------------------------------------------
+    # Автообновление клиентского .exe с сервера
+    # ------------------------------------------------------------------
+
+    def get_client_version_info(self) -> dict[str, Any]:
+        """Запрашивает информацию о последней версии клиента с /api/client/version."""
+        return dict(self._request("GET", "/api/client/version") or {})
+
+    def download_client_update(
+        self,
+        dest_path: str | Path,
+        progress_callback: Any = None,
+    ) -> Path:
+        """Потоково скачивает StudyDiary7.exe с /api/client/download с колбэком прогресса."""
+        target = Path(dest_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        url = f"{self.base_url}/api/client/download"
+        headers = {"X-API-Key": self.api_key} if self.api_key else {}
+        tmp_path = target.parent / f".{target.name}.{secrets.token_hex(4)}.tmp"
+
+        try:
+            with requests.get(
+                url,
+                headers=headers,
+                stream=True,
+                timeout=(15.0, 120.0),
+            ) as resp:
+                if resp.status_code == 401:
+                    raise ConnectionError("Ошибка авторизации (401) при скачивании обновления.")
+                if resp.status_code >= 400:
+                    raise ConnectionError(
+                        f"Ошибка сервера ({resp.status_code}) при скачивании обновления."
+                    )
+                total = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                with tmp_path.open("wb") as fh:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        fh.write(chunk)
+                        downloaded += len(chunk)
+                        if callable(progress_callback):
+                            progress_callback(downloaded, total)
+            if tmp_path.stat().st_size == 0:
+                raise ConnectionError("Скачанный файл обновления пуст.")
+            os.replace(tmp_path, target)
+            return target
+        except requests.RequestException as exc:
+            raise ConnectionError(f"Ошибка сети при скачивании обновления: {exc}") from exc
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
 

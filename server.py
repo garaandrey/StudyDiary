@@ -15,6 +15,7 @@ REST API сервер для «Дневника самообучающегося
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -62,6 +63,7 @@ _BASE_DIR = Path(__file__).resolve().parent
 _load_env_file(_BASE_DIR / ".env")
 
 import server_db  # noqa: E402
+from version import APP_VERSION  # noqa: E402
 
 logger = logging.getLogger("study_diary.server")
 
@@ -183,6 +185,18 @@ class PurchaseStatusPayload(BaseModel):
     status: str
 
 
+class ChatMessageCreatePayload(BaseModel):
+    sender_role: str = "student"
+    sender_name: str = ""
+    text: str = ""
+    image_filename: str = ""
+
+
+class ChatReadPayload(BaseModel):
+    role: str = "student"
+    up_to_id: Optional[int] = None
+
+
 # -----------------------------------------------------------------------------
 # Вспомогательные функции
 # -----------------------------------------------------------------------------
@@ -236,6 +250,84 @@ def _build_safe_media_filename(original_name: str, digest_prefix: str) -> str:
     if raw_stem.endswith(suffix_tag):
         return f"{raw_stem}{ext}"
     return f"{raw_stem}{suffix_tag}{ext}"
+
+
+def _resolve_updates_dir() -> Path:
+    explicit = os.environ.get("DIARY_UPDATES_DIR", "").strip()
+    if explicit:
+        upd = Path(explicit).expanduser().resolve()
+        upd.mkdir(parents=True, exist_ok=True)
+        return upd
+    env_data = os.environ.get("DIARY_DATA_DIR", "").strip()
+    if env_data:
+        upd = Path(env_data).expanduser().resolve() / "updates"
+        upd.mkdir(parents=True, exist_ok=True)
+        return upd
+    upd = _BASE_DIR / "updates"
+    upd.mkdir(parents=True, exist_ok=True)
+    return upd
+
+
+def _find_update_file(filename: str) -> Optional[Path]:
+    primary = _resolve_updates_dir() / filename
+    if primary.is_file():
+        return primary
+    fallback = _BASE_DIR / "updates" / filename
+    if fallback.is_file():
+        return fallback
+    return None
+
+
+async def _save_uploaded_image(target_dir: Path, file: UploadFile, default_name: str = "image.png") -> Dict[str, Any]:
+    max_bytes = _max_upload_bytes()
+    chunks: List[bytes] = []
+    total_size = 0
+    while True:
+        chunk = await file.read(1024 * 256)
+        if not chunk:
+            break
+        total_size += len(chunk)
+        if total_size > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Файл слишком большой (максимум {max_bytes // (1024 * 1024)} МБ).",
+            )
+        chunks.append(chunk)
+
+    if total_size == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Загружаемый файл пуст.",
+        )
+
+    content = b"".join(chunks)
+    digest = hashlib.sha256(content).hexdigest()
+    final_name = _build_safe_media_filename(file.filename or default_name, digest[:10])
+    dest_path = (target_dir / final_name).resolve()
+    if dest_path.parent != target_dir.resolve():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Недопустимое имя файла.",
+        )
+
+    if not dest_path.exists():
+        tmp_path = target_dir / f".{final_name}.{secrets.token_hex(4)}.tmp"
+        try:
+            tmp_path.write_bytes(content)
+            os.replace(tmp_path, dest_path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    return {
+        "ok": True,
+        "filename": final_name,
+        "size": total_size,
+        "sha256": digest,
+    }
 
 
 # -----------------------------------------------------------------------------
@@ -926,6 +1018,108 @@ def create_app(
     @router.get("/achievements")
     def get_achievements_status(db: server_db.StudyDatabase = Depends(get_db)) -> List[Dict[str, Any]]:
         return db.get_achievements_status()
+
+    # ------------------------------------------------------------------
+    # 6. Семейный чат со скриншотами (/api/chat/*)
+    # ------------------------------------------------------------------
+
+    @router.get("/chat/messages")
+    def get_chat_messages(
+        role: str = Query(default="student"),
+        limit: int = Query(default=100, ge=1, le=500),
+        db: server_db.StudyDatabase = Depends(get_db),
+    ) -> Dict[str, Any]:
+        return db.get_chat_messages(role=role, limit=limit)
+
+    @router.post("/chat/messages")
+    def create_chat_message(
+        payload: ChatMessageCreatePayload,
+        db: server_db.StudyDatabase = Depends(get_db),
+    ) -> Dict[str, Any]:
+        return db.add_chat_message(
+            sender_role=payload.sender_role,
+            sender_name=payload.sender_name,
+            text=payload.text,
+            image_filename=payload.image_filename,
+        )
+
+    @router.post("/chat/upload")
+    async def upload_chat_media(file: UploadFile = File(...)) -> Dict[str, Any]:
+        target_dir = server_db.get_chat_media_dir()
+        return await _save_uploaded_image(target_dir, file, default_name="screenshot.png")
+
+    @router.get("/chat/media/{filename}")
+    def download_chat_media(filename: str) -> FileResponse:
+        target_dir = server_db.get_chat_media_dir().resolve()
+        safe_name = server_db.extract_media_filename(filename)
+        if not safe_name or safe_name != filename:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Недопустимое имя файла.",
+            )
+        file_path = (target_dir / safe_name).resolve()
+        if file_path.parent != target_dir or not file_path.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Файл чата '{safe_name}' не найден.",
+            )
+        return FileResponse(
+            path=str(file_path),
+            filename=safe_name,
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
+    @router.post("/chat/read")
+    def mark_chat_read(
+        payload: ChatReadPayload,
+        db: server_db.StudyDatabase = Depends(get_db),
+    ) -> Dict[str, Any]:
+        return db.mark_chat_read(role=payload.role, up_to_id=payload.up_to_id)
+
+    # ------------------------------------------------------------------
+    # 7. Автообновление клиентского .exe (/api/client/*)
+    # ------------------------------------------------------------------
+
+    @router.get("/client/version")
+    def get_client_version() -> Dict[str, Any]:
+        version_file = _find_update_file("version.json")
+        exe_file = _find_update_file("StudyDiary7.exe")
+        if version_file is None:
+            return {
+                "version": APP_VERSION,
+                "changelog": "",
+                "download_available": exe_file is not None,
+            }
+        try:
+            raw = json.loads(version_file.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raw = {}
+        except Exception as exc:
+            logger.warning("Ошибка чтения %s: %s", version_file, exc)
+            return {
+                "version": APP_VERSION,
+                "changelog": "",
+                "download_available": exe_file is not None,
+            }
+        return {
+            "version": str(raw.get("version") or APP_VERSION).strip() or APP_VERSION,
+            "changelog": str(raw.get("changelog") or "").strip(),
+            "download_available": exe_file is not None,
+        }
+
+    @router.get("/client/download")
+    def download_client_exe() -> FileResponse:
+        exe_file = _find_update_file("StudyDiary7.exe")
+        if exe_file is None or not exe_file.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Файл обновления StudyDiary7.exe не найден на сервере.",
+            )
+        return FileResponse(
+            path=str(exe_file),
+            media_type="application/octet-stream",
+            filename="StudyDiary7.exe",
+        )
 
     app.include_router(router)
     return app

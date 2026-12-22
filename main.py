@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from chat_widget import FamilyChatOverlay
 from database import DAILY_SLOTS, STUDY_END_DATE, STUDY_START_DATE, StudyDatabase
 from dialogs import FirstRunDialog, LessonTasksDialog, PasswordDialog, RoleLoginDialog, TopicRatingDialog
 from screens_admin import (
@@ -50,6 +51,8 @@ from screens_main import (
     SubjectsScreen,
 )
 from styles import MAIN_STYLESHEET
+from updater import UpdateCheckWorker, UpdateDialog
+from version import APP_VERSION
 
 
 def apply_forced_light_theme(app: QApplication) -> None:
@@ -216,9 +219,10 @@ class ToastNotification(QFrame):
         parent = self.parentWidget()
         if not parent:
             return
-        margin = 22
-        x = max(margin, parent.width() - self.width() - margin)
-        y = max(margin, parent.height() - self.height() - margin)
+        margin_x = 22
+        bottom_offset = 96  # оставляем место под плавающую кнопку семейного чата
+        x = max(margin_x, parent.width() - self.width() - margin_x)
+        y = max(66, parent.height() - self.height() - bottom_offset)
         self.move(x, y)
 
 
@@ -242,6 +246,8 @@ class MainWindow(QMainWindow):
         self.current_page = "home"
         self._fired_notifications: set[str] = set()
         self._tray: Optional[QSystemTrayIcon] = None
+        self._tray_last_kind: str = ""
+        self._update_worker: Optional[UpdateCheckWorker] = None
 
         self.setWindowTitle("Дневник самообучающегося — 7 класс")
         self.setWindowIcon(app_icon)
@@ -252,14 +258,23 @@ class MainWindow(QMainWindow):
         self._build_ui()
 
         self.toast = ToastNotification(self)
+        self.chat_overlay = FamilyChatOverlay(
+            parent_window=self,
+            db=self.db,
+            is_admin=self.is_admin,
+            on_new_remote_message=self._on_new_chat_message,
+        )
         self.apply_role(self.user_role, notify=False)
         self.navigate_to("home")
 
-        # Таймер обновления часов в верхней панели и локальных напоминаний
+        # Таймер обновления часов в верхней панели, локальных напоминаний и семейного чата
         self._clock_timer = QTimer(self)
         self._clock_timer.timeout.connect(self._on_tick)
         self._clock_timer.start(15_000)
         self._on_tick()
+
+        # Фоновая проверка автообновления .exe с сервера (не блокирует открытие окна)
+        QTimer.singleShot(800, self._start_update_check)
 
     @property
     def is_admin(self) -> bool:
@@ -269,6 +284,7 @@ class MainWindow(QMainWindow):
         if QSystemTrayIcon.isSystemTrayAvailable():
             self._tray = QSystemTrayIcon(self.app_icon, self)
             self._tray.setToolTip("Дневник самообучающегося (7 класс)")
+            self._tray.messageClicked.connect(self._on_tray_message_clicked)
             self._tray.show()
 
     def _build_ui(self) -> None:
@@ -441,7 +457,7 @@ class MainWindow(QMainWindow):
         sb_lay.addStretch()
 
         self.sidebar_footer = QLabel(
-            f"7 класс • РФ\n"
+            f"7 класс • РФ • v{APP_VERSION}\n"
             f"{STUDY_START_DATE.strftime('%d.%m.%Y')} — {STUDY_END_DATE.strftime('%d.%m.%Y')}"
         )
         self.sidebar_footer.setStyleSheet(
@@ -555,6 +571,10 @@ class MainWindow(QMainWindow):
         for widget in self.screens.values():
             if hasattr(widget, "set_admin_mode"):
                 widget.set_admin_mode(admin_on)
+
+        if hasattr(self, "chat_overlay") and self.chat_overlay is not None:
+            self.chat_overlay.set_admin_mode(admin_on)
+            self.chat_overlay.poll_messages(notify=False)
 
         if not admin_on and self.current_page == "settings":
             self.navigate_to("home")
@@ -844,8 +864,59 @@ class MainWindow(QMainWindow):
         self.clock_lbl.setText(f"🕒 {now.strftime('%d.%m.%Y  %H:%M')}{suffix}")
 
     def _on_tick(self) -> None:
-        self._update_clock_label()
-        self._check_reminders()
+        try:
+            self._update_clock_label()
+            self._check_reminders()
+        except Exception:
+            pass
+        self._poll_chat()
+
+    def _poll_chat(self) -> None:
+        if hasattr(self, "chat_overlay") and self.chat_overlay is not None:
+            self.chat_overlay.poll_messages(notify=True)
+
+    def _on_new_chat_message(self, msg: dict[str, Any]) -> None:
+        s_role = str(msg.get("sender_role") or "student")
+        sender_name = str(msg.get("sender_name") or "").strip() or (
+            "Мама" if s_role == "mom" else ("Папа" if s_role == "dad" else "Ученик")
+        )
+        text = str(msg.get("text") or "").strip()
+        has_img = bool(msg.get("image_filename"))
+        if text and has_img:
+            preview = f"📷 {text}"
+        elif text:
+            preview = text
+        else:
+            preview = "📷 Отправлено изображение"
+        if len(preview) > 120:
+            preview = preview[:117] + "..."
+
+        title = f"💬 Новое сообщение — {sender_name}"
+        self._tray_last_kind = "chat"
+        if hasattr(self, "toast") and self.toast is not None:
+            self.toast.show_message(title, preview, duration_ms=5500)
+        if self._tray is not None:
+            self._tray.showMessage(title, preview, QSystemTrayIcon.MessageIcon.Information, 6000)
+
+    def _on_tray_message_clicked(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        if self._tray_last_kind == "chat" and hasattr(self, "chat_overlay") and self.chat_overlay is not None:
+            self.chat_overlay.open_chat()
+
+    def _start_update_check(self) -> None:
+        if self._update_worker is not None and self._update_worker.isRunning():
+            return
+        self._update_worker = UpdateCheckWorker(self.db, parent=self)
+        self._update_worker.update_available.connect(self._on_update_available)
+        self._update_worker.start()
+
+    def _on_update_available(self, remote_version: str, changelog: str) -> None:
+        if not getattr(sys, "frozen", False):
+            return
+        dlg = UpdateDialog(self.db, remote_version=remote_version, changelog=changelog, parent=self)
+        dlg.exec()
 
     def _check_reminders(self) -> None:
         if self.db.get_setting("notifications_enabled", "1") != "1":
@@ -902,6 +973,7 @@ class MainWindow(QMainWindow):
                     title = f"Напоминание: {default_label} ({start_str}–{end_str})"
                     body = "Время сделать перерыв и восстановить силы."
 
+                self._tray_last_kind = "reminder"
                 self.toast.show_message(title, body, duration_ms=6500)
                 if self._tray is not None:
                     self._tray.showMessage(title, body, QSystemTrayIcon.MessageIcon.Information, 6000)
@@ -910,8 +982,13 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "toast") and self.toast is not None:
             self.toast.reposition()
+        if hasattr(self, "chat_overlay") and self.chat_overlay is not None:
+            self.chat_overlay.reposition()
 
     def closeEvent(self, event) -> None:
+        if self._update_worker is not None and self._update_worker.isRunning():
+            self._update_worker.quit()
+            self._update_worker.wait(1000)
         if self._tray is not None:
             self._tray.hide()
         super().closeEvent(event)

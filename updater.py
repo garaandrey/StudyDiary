@@ -1,0 +1,341 @@
+# -*- coding: utf-8 -*-
+"""
+Модуль автообновления клиентского StudyDiary7.exe с нашего VPS-сервера.
+
+Алгоритм:
+1. В фоновом потоке QThread проверяет GET /api/client/version.
+2. Если версия на сервере новее APP_VERSION и приложение запущено в собранном виде
+   (getattr(sys, 'frozen', False)):
+   - показывает диалог с описанием изменений и прогресс-баром;
+   - скачивает новый файл в StudyDiary7_new.exe рядом с текущим .exe;
+   - создаёт временный .bat-скрипт в %TEMP% (с chcp 65001 для кириллицы в путях),
+     который ждёт завершения PID процесса, заменяет StudyDiary7.exe на StudyDiary7_new.exe,
+     перезапускает обновлённый StudyDiary7.exe и удаляет сам .bat-файл
+     (не затрагивая .env и папку local_data).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Optional
+
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from database import StudyDatabase
+from version import APP_VERSION
+
+
+def parse_version(raw: str) -> tuple[int, ...]:
+    """Преобразует строку версии ('1.2.3' / 'v1.2.0') в кортеж целых чисел для сравнения."""
+    nums = [int(p) for p in re.findall(r"\d+", str(raw or ""))]
+    return tuple(nums) if nums else (0,)
+
+
+def is_newer_version(remote_version: str, current_version: str = APP_VERSION) -> bool:
+    """True, если remote_version строго новее current_version."""
+    rem = parse_version(remote_version)
+    cur = parse_version(current_version)
+    max_len = max(len(rem), len(cur))
+    rem_pad = rem + (0,) * (max_len - len(rem))
+    cur_pad = cur + (0,) * (max_len - len(cur))
+    return rem_pad > cur_pad
+
+
+def create_windows_update_script(
+    current_exe: Path,
+    new_exe: Path,
+    pid: int,
+    temp_dir: Optional[Path] = None,
+) -> Path:
+    """
+    Создаёт временный .bat-скрипт в %TEMP%, который ждёт завершения процесса по PID
+    (с защитным таймаутом), заменяет StudyDiary7.exe на StudyDiary7_new.exe,
+    запускает обновлённый .exe и удаляет сам себя.
+    """
+    tmp_root = Path(temp_dir) if temp_dir else Path(tempfile.gettempdir())
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    bat_path = tmp_root / f"study_diary_update_{secrets.token_hex(4)}.bat"
+
+    cur_str = str(current_exe.resolve())
+    new_str = str(new_exe.resolve())
+    exe_dir_str = str(current_exe.resolve().parent)
+
+    script = "\r\n".join(
+        [
+            "@echo off",
+            "chcp 65001 >nul",
+            "setlocal",
+            f'set "TARGET_PID={int(pid)}"',
+            f'set "CUR_EXE={cur_str}"',
+            f'set "NEW_EXE={new_str}"',
+            f'set "APP_DIR={exe_dir_str}"',
+            "",
+            "set /a TRIES=0",
+            ":wait_proc",
+            'tasklist /FI "PID eq %TARGET_PID%" 2>nul | find "%TARGET_PID%" >nul',
+            "if not errorlevel 1 (",
+            "    set /a TRIES+=1",
+            "    if %TRIES% LSS 20 (",
+            "        timeout /t 1 /nobreak >nul",
+            "        goto wait_proc",
+            "    )",
+            ")",
+            "timeout /t 2 /nobreak >nul",
+            "",
+            "set /a MOVE_TRIES=0",
+            ":try_replace",
+            'move /Y "%NEW_EXE%" "%CUR_EXE%" >nul 2>nul',
+            "if errorlevel 1 (",
+            "    set /a MOVE_TRIES+=1",
+            "    if %MOVE_TRIES% LSS 8 (",
+            "        timeout /t 1 /nobreak >nul",
+            "        goto try_replace",
+            "    )",
+            ")",
+            "",
+            'if exist "%CUR_EXE%" (',
+            '    start "" /D "%APP_DIR%" "%CUR_EXE%"',
+            ")",
+            'del /F /Q "%~f0" >nul 2>nul',
+            "",
+        ]
+    )
+    bat_path.write_bytes(script.encode("utf-8"))
+    return bat_path
+
+
+def launch_update_script_and_exit(new_exe_path: Path) -> None:
+    """Запускает .bat-скрипт замены .exe в отдельном процессе и завершает текущее приложение."""
+    if not getattr(sys, "frozen", False):
+        raise RuntimeError("Автозамена .exe доступна только в собранной версии приложения.")
+    current_exe = Path(sys.executable).resolve()
+    bat_path = create_windows_update_script(
+        current_exe=current_exe,
+        new_exe=new_exe_path,
+        pid=os.getpid(),
+    )
+    creationflags = 0
+    if sys.platform.startswith("win"):
+        creationflags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        )
+    subprocess.Popen(
+        ["cmd.exe", "/c", str(bat_path)],
+        cwd=str(Path(tempfile.gettempdir())),
+        creationflags=creationflags,
+        close_fds=True,
+    )
+    app = QApplication.instance()
+    if app is not None:
+        app.quit()
+
+
+class UpdateCheckWorker(QThread):
+    """Фоновая проверка новой версии на сервере (не блокирует запуск окна)."""
+
+    update_available = Signal(str, str)  # (remote_version, changelog)
+
+    def __init__(self, db: StudyDatabase, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.db = db
+
+    def run(self) -> None:
+        try:
+            info = self.db.get_client_version_info()
+        except Exception:
+            return
+        remote_ver = str(info.get("version") or "").strip()
+        changelog = str(info.get("changelog") or "").strip()
+        download_ok = info.get("download_available", True)
+        if remote_ver and download_ok and is_newer_version(remote_ver, APP_VERSION):
+            self.update_available.emit(remote_ver, changelog)
+
+
+class UpdateDownloadWorker(QThread):
+    """Фоновое потоковое скачивание StudyDiary7_new.exe с прогрессом."""
+
+    progress_changed = Signal(int, int, int)  # (pct, downloaded_bytes, total_bytes)
+    download_finished = Signal(str)          # path to StudyDiary7_new.exe
+    download_failed = Signal(str)            # error message
+
+    def __init__(self, db: StudyDatabase, dest_path: Path, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.db = db
+        self.dest_path = dest_path
+
+    def run(self) -> None:
+        try:
+            def _on_progress(downloaded: int, total: int) -> None:
+                pct = int((downloaded / total) * 100) if total > 0 else 0
+                self.progress_changed.emit(min(100, pct), downloaded, total)
+
+            saved = self.db.download_client_update(self.dest_path, progress_callback=_on_progress)
+            self.download_finished.emit(str(saved))
+        except Exception as exc:
+            self.download_failed.emit(str(exc))
+
+
+class UpdateDialog(QDialog):
+    """Окно предложения и установки обновления StudyDiary7.exe."""
+
+    def __init__(
+        self,
+        db: StudyDatabase,
+        remote_version: str,
+        changelog: str = "",
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.db = db
+        self.remote_version = remote_version
+        self.changelog = changelog
+        self._dl_worker: Optional[UpdateDownloadWorker] = None
+
+        self.setWindowTitle("Доступно обновление дневника")
+        self.setModal(True)
+        self.setFixedWidth(480)
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 20)
+        lay.setSpacing(14)
+
+        banner = QFrame()
+        banner.setProperty("accentcard", "true")
+        b_lay = QVBoxLayout(banner)
+        b_lay.setContentsMargins(16, 14, 16, 14)
+        b_lay.setSpacing(4)
+
+        title = QLabel(f"🚀  Доступна новая версия {self.remote_version}")
+        title.setStyleSheet("font-size: 16px; font-weight: 800; color: #3B0764;")
+        sub = QLabel(f"Текущая версия: {APP_VERSION}  →  Новая версия: {self.remote_version}")
+        sub.setStyleSheet("font-size: 12.5px; font-weight: 600; color: #475569;")
+        b_lay.addWidget(title)
+        b_lay.addWidget(sub)
+        lay.addWidget(banner)
+
+        if self.changelog:
+            ch_lbl = QLabel("Что нового:")
+            ch_lbl.setStyleSheet("font-weight: 700; font-size: 13px; color: #161926;")
+            lay.addWidget(ch_lbl)
+
+            ch_box = QTextEdit()
+            ch_box.setReadOnly(True)
+            ch_box.setPlainText(self.changelog)
+            ch_box.setMaximumHeight(130)
+            lay.addWidget(ch_box)
+
+        note = QLabel(
+            "Ваши настройки (.env) и локальный кэш (local_data) останутся без изменений.\n"
+            "После загрузки программа автоматически перезапустится."
+        )
+        note.setWordWrap(True)
+        note.setProperty("role", "muted")
+        lay.addWidget(note)
+
+        self.status_lbl = QLabel("")
+        self.status_lbl.setStyleSheet("font-size: 12px; font-weight: 600; color: #6229EE;")
+        self.status_lbl.hide()
+        lay.addWidget(self.status_lbl)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.hide()
+        lay.addWidget(self.progress_bar)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+
+        self.later_btn = QPushButton("Позже")
+        self.later_btn.setProperty("btn", "secondary")
+        self.later_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.later_btn.clicked.connect(self.reject)
+
+        self.update_btn = QPushButton("⬇  Обновить сейчас")
+        self.update_btn.setProperty("btn", "primary")
+        self.update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.update_btn.clicked.connect(self._start_download)
+
+        btn_row.addWidget(self.later_btn)
+        btn_row.addWidget(self.update_btn)
+        lay.addLayout(btn_row)
+
+    def _start_download(self) -> None:
+        if not getattr(sys, "frozen", False):
+            QMessageBox.information(
+                self,
+                "Режим разработки",
+                "Автообновление .exe выполняется только в собранной версии StudyDiary7.exe.",
+            )
+            return
+
+        exe_dir = Path(sys.executable).resolve().parent
+        dest = exe_dir / "StudyDiary7_new.exe"
+
+        self.update_btn.setEnabled(False)
+        self.later_btn.setEnabled(False)
+        self.status_lbl.setText("Скачивание обновления с сервера...")
+        self.status_lbl.show()
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.show()
+
+        self._dl_worker = UpdateDownloadWorker(self.db, dest, parent=self)
+        self._dl_worker.progress_changed.connect(self._on_progress)
+        self._dl_worker.download_finished.connect(self._on_finished)
+        self._dl_worker.download_failed.connect(self._on_failed)
+        self._dl_worker.start()
+
+    def _on_progress(self, pct: int, downloaded: int, total: int) -> None:
+        dl_mb = downloaded / (1024 * 1024)
+        if total > 0:
+            if self.progress_bar.maximum() == 0:
+                self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(pct)
+            tot_mb = total / (1024 * 1024)
+            self.status_lbl.setText(f"Загрузка: {dl_mb:.1f} / {tot_mb:.1f} МБ ({pct}%)")
+        else:
+            self.status_lbl.setText(f"Загрузка: {dl_mb:.1f} МБ...")
+
+    def _on_finished(self, path_str: str) -> None:
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100)
+        self.status_lbl.setText("Обновление загружено! Перезапуск приложения...")
+        try:
+            launch_update_script_and_exit(Path(path_str))
+            self.accept()
+        except Exception as exc:
+            self._on_failed(str(exc))
+
+    def _on_failed(self, error_msg: str) -> None:
+        self.progress_bar.hide()
+        self.status_lbl.setText("")
+        self.status_lbl.hide()
+        self.update_btn.setEnabled(True)
+        self.later_btn.setEnabled(True)
+        QMessageBox.warning(
+            self,
+            "Ошибка обновления",
+            f"Не удалось установить обновление:\n{error_msg}",
+        )

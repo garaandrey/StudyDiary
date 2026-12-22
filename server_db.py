@@ -275,6 +275,12 @@ def get_backgrounds_dir() -> Path:
     return bg_dir
 
 
+def get_chat_media_dir() -> Path:
+    chat_dir = get_local_data_dir() / "chat_media"
+    chat_dir.mkdir(parents=True, exist_ok=True)
+    return chat_dir
+
+
 def extract_media_filename(raw_path: Optional[str]) -> str:
     """
     Извлекает безопасное имя файла из пути (поддерживает и Windows '\\', и POSIX '/').
@@ -713,6 +719,18 @@ class StudyDatabase:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender_role TEXT NOT NULL DEFAULT 'student', -- student | mom | dad
+                sender_name TEXT NOT NULL DEFAULT '',
+                text TEXT NOT NULL DEFAULT '',
+                image_filename TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                is_read_by_student INTEGER NOT NULL DEFAULT 0,
+                is_read_by_parents INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_messages_id ON chat_messages(id DESC);
             """
         )
         self.conn.commit()
@@ -3022,3 +3040,116 @@ class StudyDatabase:
             for r in rows:
                 writer.writerow([r.get(h, "") for h in headers])
         return len(rows)
+
+    # ------------------------------------------------------------------
+    # Семейный чат (ученик <-> мама / папа) со скриншотами
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _normalize_chat_reader_role(role: Optional[str]) -> str:
+        raw = str(role or "student").strip().lower()
+        if raw in ("parents", "parent", "admin", "mom", "dad"):
+            return "parents"
+        return "student"
+
+    @staticmethod
+    def _normalize_chat_sender_role(role: Optional[str]) -> str:
+        raw = str(role or "student").strip().lower()
+        if raw in ("mom", "mama", "мама"):
+            return "mom"
+        if raw in ("dad", "papa", "папа"):
+            return "dad"
+        return "student"
+
+    def get_chat_messages(self, role: str = "student", limit: int = 100) -> dict[str, Any]:
+        """Возвращает последние сообщения чата (до limit) и счётчик непрочитанных для роли."""
+        reader = self._normalize_chat_reader_role(role)
+        safe_limit = max(1, min(500, int(limit or 100)))
+        rows = self.conn.execute(
+            """
+            SELECT * FROM (
+                SELECT id, sender_role, sender_name, text, image_filename,
+                       created_at, is_read_by_student, is_read_by_parents
+                FROM chat_messages
+                ORDER BY id DESC
+                LIMIT ?
+            ) sub
+            ORDER BY id ASC
+            """,
+            (safe_limit,),
+        ).fetchall()
+        unread_col = "is_read_by_student" if reader == "student" else "is_read_by_parents"
+        unread_count = int(
+            self.conn.execute(
+                f"SELECT COUNT(*) FROM chat_messages WHERE {unread_col} = 0"
+            ).fetchone()[0]
+        )
+        messages = [dict(r) for r in rows]
+        latest_id = int(messages[-1]["id"]) if messages else 0
+        return {
+            "messages": messages,
+            "unread_count": unread_count,
+            "latest_id": latest_id,
+            "role": reader,
+        }
+
+    def add_chat_message(
+        self,
+        sender_role: str,
+        sender_name: str = "",
+        text: str = "",
+        image_filename: str = "",
+    ) -> dict[str, Any]:
+        """Сохраняет новое сообщение в семейный чат (текст и/или скриншот)."""
+        s_role = self._normalize_chat_sender_role(sender_role)
+        clean_text = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if len(clean_text) > 2000:
+            clean_text = clean_text[:2000]
+        clean_img = extract_media_filename(image_filename)
+        if not clean_text and not clean_img:
+            raise ValueError("Сообщение должно содержать текст или изображение.")
+
+        clean_name = str(sender_name or "").strip()
+        if not clean_name:
+            if s_role == "mom":
+                clean_name = "Мама"
+            elif s_role == "dad":
+                clean_name = "Папа"
+            else:
+                prof = self.conn.execute("SELECT nickname FROM user_profile WHERE id = 1").fetchone()
+                clean_name = (prof["nickname"].strip() if prof and prof["nickname"] else "") or "Ученик"
+        if len(clean_name) > 64:
+            clean_name = clean_name[:64]
+
+        is_read_student = 1 if s_role == "student" else 0
+        is_read_parents = 1 if s_role in ("mom", "dad") else 0
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        cur = self.conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO chat_messages (
+                sender_role, sender_name, text, image_filename,
+                created_at, is_read_by_student, is_read_by_parents
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (s_role, clean_name, clean_text, clean_img, now_str, is_read_student, is_read_parents),
+        )
+        msg_id = int(cur.lastrowid)
+        self.conn.commit()
+        row = self.conn.execute("SELECT * FROM chat_messages WHERE id = ?", (msg_id,)).fetchone()
+        return dict(row)
+
+    def mark_chat_read(self, role: str = "student", up_to_id: Optional[int] = None) -> dict[str, Any]:
+        """Отмечает все сообщения (или до up_to_id) прочитанными для выбранной роли."""
+        reader = self._normalize_chat_reader_role(role)
+        col = "is_read_by_student" if reader == "student" else "is_read_by_parents"
+        cur = self.conn.cursor()
+        if up_to_id is not None:
+            cur.execute(f"UPDATE chat_messages SET {col} = 1 WHERE {col} = 0 AND id <= ?", (int(up_to_id),))
+        else:
+            cur.execute(f"UPDATE chat_messages SET {col} = 1 WHERE {col} = 0")
+        updated = int(cur.rowcount or 0)
+        self.conn.commit()
+        remaining = int(self.conn.execute(f"SELECT COUNT(*) FROM chat_messages WHERE {col} = 0").fetchone()[0])
+        return {"ok": True, "updated": updated, "unread_count": remaining, "role": reader}
