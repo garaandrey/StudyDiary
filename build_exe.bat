@@ -41,7 +41,7 @@ if not exist ".venv\Scripts\python.exe" (
 
 set "VENV_PY=.venv\Scripts\python.exe"
 
-echo [2/4] Installing PySide6 and PyInstaller ...
+echo [2/4] Installing dependencies from requirements.txt ...
 "%VENV_PY%" -m pip install --upgrade pip
 "%VENV_PY%" -m pip install -r requirements.txt
 if errorlevel 1 (
@@ -51,18 +51,25 @@ if errorlevel 1 (
 )
 
 echo.
-echo [3/4] Building standalone Windows executable ...
-"%VENV_PY%" -m PyInstaller --noconfirm --clean --windowed --onedir --name "StudyDiary7" --hidden-import "PySide6.QtCore" --hidden-import "PySide6.QtGui" --hidden-import "PySide6.QtWidgets" main.py
+echo [3/4] Building standalone Windows executable via StudyDiary7.spec ...
+"%VENV_PY%" -m PyInstaller --noconfirm --clean StudyDiary7.spec
 if errorlevel 1 (
     echo [ERROR] PyInstaller build failed.
     pause
     exit /b 1
 )
 
+if exist ".env.example" (
+    copy /Y ".env.example" "dist\StudyDiary7\.env.example" >nul
+)
+
 echo.
 echo [4/4] Done!
 echo Executable: %~dp0dist\StudyDiary7\StudyDiary7.exe
-echo Local data folder will be created automatically at:
+echo.
+echo IMPORTANT: Create .env next to StudyDiary7.exe (copy from .env.example)
+echo with DIARY_SERVER_URL and DIARY_API_KEY. It is NOT bundled into the .exe.
+echo Cached avatars/backgrounds will be stored in:
 echo   %~dp0dist\StudyDiary7\local_data\
 echo.
 popd

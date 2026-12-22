@@ -1,26 +1,36 @@
 # -*- coding: utf-8 -*-
 """
-Локальная база данных SQLite и бизнес-логика приложения «Дневник самообучающегося» (7 класс).
-Хранит все данные в подпапке ./local_data/study_diary.db рядом с исполняемым файлом.
+Клиентский контроллер БД приложения «Дневник самообучающегося» (7 класс).
+Сохраняет 100% совместимость со всеми функциями, константами и методами StudyDatabase,
+но выполняет все операции с общей базой через удалённый REST API сервер (FastAPI) по HTTP.
 
-Учебный период: 03.12.2026 — 30.03.2027 (с учётом производственного календаря РФ:
-новогодние каникулы 31.12.2026–10.01.2027, 21–23.02.2027, 6–8.03.2027 и
-перенесённая рабочая суббота 20.02.2027 по расписанию понедельника).
-Основной курс (03.12.2026 — 26.02.2027): темы идут последовательно блоками по 2–6 уроков без повторов.
-Повторение (01.03.2027 — 30.03.2027, последние 4 недели): по 1 теме на урок каждый день.
+Параметры подключения (DIARY_SERVER_URL, DIARY_API_KEY) загружаются из:
+1. Аргументов конструктора StudyDatabase(server_url=..., api_key=...)
+2. Переменных окружения (DIARY_SERVER_URL, DIARY_API_KEY, DIARY_REQUEST_TIMEOUT)
+3. Файла .env рядом с приложением (.exe или скриптом)
+4. Локального конфига config.json / diary_client.json рядом с приложением
+
+Аватарки и фоны автоматически загружаются на сервер и кэшируются локально в
+./local_data/avatars и ./local_data/backgrounds.
 """
 
 from __future__ import annotations
 
 import csv
 import hashlib
+import json
 import os
 import secrets
-import sqlite3
+import shutil
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote
+
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # -----------------------------------------------------------------------------
 # Константы учебного периода и производственного календаря РФ (2026–2027)
@@ -252,7 +262,11 @@ def get_app_base_dir() -> Path:
 
 
 def get_local_data_dir() -> Path:
-    data_dir = get_app_base_dir() / "local_data"
+    env_dir = os.environ.get("DIARY_DATA_DIR", "").strip()
+    if env_dir:
+        data_dir = Path(env_dir).expanduser().resolve()
+    else:
+        data_dir = get_app_base_dir() / "local_data"
     data_dir.mkdir(parents=True, exist_ok=True)
     return data_dir
 
@@ -488,439 +502,342 @@ def xp_to_level_info(total_xp: int, total_topics: int = 109) -> dict[str, int]:
     }
 
 
-class StudyDatabase:
-    """Единый контроллер локальной БД SQLite и расчётов приложения."""
 
-    def __init__(self, db_path: Optional[Path] = None) -> None:
-        self.db_path = db_path or (get_local_data_dir() / "study_diary.db")
-        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA foreign_keys = ON;")
-        self._init_schema()
-        self._run_migrations()
-        self._seed_if_empty()
-        self._run_post_seed_migrations()
+# -----------------------------------------------------------------------------
+# Загрузка клиентской конфигурации (.env / config.json) и работа с медиафайлами
+# -----------------------------------------------------------------------------
+
+
+def _parse_env_file(env_path: Path) -> dict[str, str]:
+    """Читает пары KEY=VALUE из .env файла без перезаписи уже заданных env-переменных."""
+    values: dict[str, str] = {}
+    if not env_path.is_file():
+        return values
+    try:
+        from dotenv import dotenv_values  # type: ignore
+
+        raw = dotenv_values(str(env_path))
+        return {str(k): str(v) for k, v in raw.items() if k and v is not None}
+    except Exception:
+        pass
+
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            if key:
+                values[key] = val
+    except Exception:
+        pass
+    return values
+
+
+def _load_json_config(base_dir: Path) -> dict[str, Any]:
+    """Читает локальный JSON-конфиг (config.json или diary_client.json) рядом с программой."""
+    for name in ("config.json", "diary_client.json"):
+        cfg_path = base_dir / name
+        if cfg_path.is_file():
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                continue
+    return {}
+
+
+def _resolve_client_config(
+    server_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    timeout: Optional[float] = None,
+) -> tuple[str, str, float]:
+    """
+    Определяет (server_url, api_key, timeout) по приоритету:
+    аргументы -> переменные окружения -> .env рядом с программой -> config.json.
+
+    В собранном PyInstaller .exe (getattr(sys, "frozen", False)) файлы .env и
+    config.json ищутся СТРОГО в папке рядом с .exe (Path(sys.executable).parent),
+    а не в текущей рабочей директории (CWD) и не во временной папке sys._MEIPASS.
+    """
+    is_frozen = bool(getattr(sys, "frozen", False))
+    base_dir = get_app_base_dir()
+    env_vals: dict[str, str] = {}
+    app_env = base_dir / ".env"
+    if not is_frozen:
+        cwd_env = Path.cwd() / ".env"
+        if cwd_env.is_file() and cwd_env.resolve() != app_env.resolve():
+            env_vals.update(_parse_env_file(cwd_env))
+    if app_env.is_file():
+        env_vals.update(_parse_env_file(app_env))
+    json_cfg = _load_json_config(base_dir)
+
+    def _pick(explicit: Any, env_key: str, json_keys: tuple[str, ...], default: str) -> str:
+        if explicit is not None and str(explicit).strip():
+            return str(explicit).strip()
+        from_os = os.environ.get(env_key, "").strip()
+        if from_os:
+            return from_os
+        from_env_file = str(env_vals.get(env_key, "")).strip()
+        if from_env_file:
+            return from_env_file
+        for jk in json_keys:
+            val = json_cfg.get(jk)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        return default
+
+    resolved_url = _pick(
+        server_url,
+        "DIARY_SERVER_URL",
+        ("server_url", "api_url", "DIARY_SERVER_URL"),
+        "http://127.0.0.1:8000",
+    ).rstrip("/")
+    resolved_key = _pick(
+        api_key,
+        "DIARY_API_KEY",
+        ("api_key", "DIARY_API_KEY"),
+        "",
+    )
+    raw_timeout = _pick(
+        timeout,
+        "DIARY_REQUEST_TIMEOUT",
+        ("timeout", "request_timeout", "DIARY_REQUEST_TIMEOUT"),
+        "15",
+    )
+    try:
+        resolved_timeout = max(2.0, float(raw_timeout))
+    except ValueError:
+        resolved_timeout = 15.0
+
+    return resolved_url, resolved_key, resolved_timeout
+
+
+def _extract_media_filename(raw_path: Optional[str]) -> str:
+    """Извлекает безопасное имя файла из Windows/POSIX пути."""
+    if not raw_path:
+        return ""
+    cleaned = str(raw_path).strip().replace("\\", "/")
+    if not cleaned:
+        return ""
+    name = cleaned.rsplit("/", 1)[-1].strip()
+    if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
+        return ""
+    return name
+
+
+def _to_iso_date(value: Any) -> str:
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return str(value).strip()[:10]
+
+
+class StudyDatabase:
+    """
+    HTTP-клиент к удалённому REST API серверу «Дневника самообучающегося».
+    Полностью совместим по сигнатурам и возвращаемым форматам с локальным StudyDatabase.
+    """
+
+    def __init__(
+        self,
+        db_path: Optional[Path] = None,
+        server_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> None:
+        self.db_path = Path(db_path) if db_path else (get_local_data_dir() / "study_diary.db")
+        self.base_url, self.api_key, self.timeout = _resolve_client_config(
+            server_url=server_url,
+            api_key=api_key,
+            timeout=timeout,
+        )
+        self.session = requests.Session()
+        retry = Retry(
+            total=2,
+            connect=2,
+            read=1,
+            backoff_factor=0.3,
+            status_forcelist=(502, 503, 504),
+            allowed_methods=frozenset({"GET", "HEAD", "OPTIONS"}),
+            raise_on_status=False,
+        )
+        adapter = HTTPAdapter(max_retries=retry, pool_connections=8, pool_maxsize=8)
+        self.session.mount("http://", adapter)
+        self.session.mount("https://", adapter)
+        if self.api_key:
+            self.session.headers.update({"X-API-Key": self.api_key})
 
     def close(self) -> None:
         try:
-            self.conn.close()
+            self.session.close()
         except Exception:
             pass
 
     # ------------------------------------------------------------------
-    # Схема БД, миграции и первичное наполнение
+    # Базовый HTTP-транспорт и синхронизация медиафайлов
     # ------------------------------------------------------------------
-    def _init_schema(self) -> None:
-        cur = self.conn.cursor()
-        cur.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS subjects (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                short_name TEXT NOT NULL,
-                priority TEXT NOT NULL DEFAULT 'Средний',
-                lessons_per_week INTEGER NOT NULL DEFAULT 2,
-                color TEXT NOT NULL DEFAULT '#6229EE',
-                icon TEXT NOT NULL DEFAULT '📘',
-                sort_order INTEGER NOT NULL DEFAULT 100
-            );
 
-            CREATE TABLE IF NOT EXISTS textbooks (
-                id TEXT PRIMARY KEY,
-                subject_id TEXT NOT NULL,
-                title TEXT NOT NULL,
-                authors TEXT NOT NULL DEFAULT '',
-                publisher TEXT NOT NULL DEFAULT '',
-                year_info TEXT NOT NULL DEFAULT '',
-                fpu_status TEXT NOT NULL DEFAULT 'Действующий ФПУ',
-                FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE
-            );
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Optional[dict[str, Any]] = None,
+        json_body: Optional[dict[str, Any]] = None,
+        files: Any = None,
+        expect_json: bool = True,
+        allow_404: bool = False,
+    ) -> Any:
+        url = f"{self.base_url}{path}"
+        clean_params = {k: v for k, v in (params or {}).items() if v is not None}
+        try:
+            resp = self.session.request(
+                method=method,
+                url=url,
+                params=clean_params or None,
+                json=json_body,
+                files=files,
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            raise ConnectionError(
+                f"Не удалось подключиться к серверу дневника ({self.base_url}): {exc}"
+            ) from exc
 
-            CREATE TABLE IF NOT EXISTS topics (
-                id TEXT PRIMARY KEY,
-                subject_id TEXT NOT NULL,
-                textbook_id TEXT,
-                order_index INTEGER NOT NULL DEFAULT 1,
-                title TEXT NOT NULL,
-                paragraphs TEXT NOT NULL DEFAULT '',
-                month_plan TEXT NOT NULL DEFAULT 'Месяц 1',
-                status TEXT NOT NULL DEFAULT 'not_started', -- not_started | review | completed
-                last_score INTEGER,
-                admin_grade INTEGER,                        -- Оценка администратора (1..5 или NULL)
-                admin_comment TEXT NOT NULL DEFAULT '',     -- Комментарий администратора (до 300 симв., скрыт от ученика)
-                attempts INTEGER NOT NULL DEFAULT 0,
-                completed_at TEXT,
-                FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE,
-                FOREIGN KEY (textbook_id) REFERENCES textbooks(id) ON DELETE SET NULL
-            );
+        if allow_404 and resp.status_code == 404:
+            return None
 
-            CREATE TABLE IF NOT EXISTS weekly_template (
-                weekday INTEGER NOT NULL,       -- 0=Пн .. 4=Пт
-                slot_number INTEGER NOT NULL,   -- 1,2,3,5,6,7
-                subject_id TEXT NOT NULL,
-                task_text TEXT NOT NULL DEFAULT '',
-                PRIMARY KEY (weekday, slot_number),
-                FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE
-            );
+        if resp.status_code >= 400:
+            detail = ""
+            error_type = ""
+            try:
+                err_data = resp.json()
+                if isinstance(err_data, dict):
+                    detail = str(err_data.get("detail") or "")
+                    error_type = str(err_data.get("error_type") or "")
+            except Exception:
+                detail = resp.text.strip()[:300]
 
-            CREATE TABLE IF NOT EXISTS daily_plan (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                plan_date TEXT NOT NULL,        -- YYYY-MM-DD
-                slot_number INTEGER NOT NULL,   -- 1,2,3,5,6,7
-                subject_id TEXT NOT NULL,
-                topic_id TEXT,
-                is_review INTEGER NOT NULL DEFAULT 0,
-                completed INTEGER NOT NULL DEFAULT 0,
-                score INTEGER,
-                task_text TEXT NOT NULL DEFAULT '',
-                UNIQUE (plan_date, slot_number),
-                FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE,
-                FOREIGN KEY (topic_id) REFERENCES topics(id) ON DELETE SET NULL
-            );
+            if resp.status_code == 400 and error_type == "ValueError":
+                raise ValueError(detail or "Некорректные данные запроса")
+            if resp.status_code == 401:
+                raise ConnectionError(
+                    "Ошибка авторизации (401): неверный или отсутствующий DIARY_API_KEY."
+                )
+            raise ConnectionError(
+                f"Ошибка сервера ({resp.status_code}) при {method} {path}: {detail or resp.reason}"
+            )
 
-            CREATE TABLE IF NOT EXISTS topic_subtasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                topic_id TEXT NOT NULL,
-                title TEXT NOT NULL,
-                textbook_id TEXT,
-                sort_order INTEGER NOT NULL DEFAULT 0,
-                is_done INTEGER NOT NULL DEFAULT 0,
-                FOREIGN KEY (topic_id) REFERENCES topics(id) ON DELETE CASCADE,
-                FOREIGN KEY (textbook_id) REFERENCES textbooks(id) ON DELETE SET NULL
-            );
+        if not expect_json:
+            return resp
+        return resp.json()
 
-            CREATE TABLE IF NOT EXISTS weekly_template_subtasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                weekday INTEGER NOT NULL,
-                slot_number INTEGER NOT NULL,
-                title TEXT NOT NULL,
-                textbook_id TEXT,
-                sort_order INTEGER NOT NULL DEFAULT 0,
-                FOREIGN KEY (textbook_id) REFERENCES textbooks(id) ON DELETE SET NULL
-            );
+    def check_connection(self) -> dict[str, Any]:
+        """Проверяет доступность удалённого сервера и валидность X-API-Key."""
+        return self._request("GET", "/api/health")
 
-            CREATE TABLE IF NOT EXISTS daily_plan_subtasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                plan_id INTEGER NOT NULL,
-                title TEXT NOT NULL,
-                textbook_id TEXT,
-                sort_order INTEGER NOT NULL DEFAULT 0,
-                is_done INTEGER NOT NULL DEFAULT 0,
-                completed_at TEXT NOT NULL DEFAULT '',
-                coins_awarded INTEGER NOT NULL DEFAULT 0,
-                FOREIGN KEY (plan_id) REFERENCES daily_plan(id) ON DELETE CASCADE,
-                FOREIGN KEY (textbook_id) REFERENCES textbooks(id) ON DELETE SET NULL
-            );
+    @staticmethod
+    def _get_media_cache_dir(kind: str) -> Path:
+        if kind == "avatars":
+            return get_avatars_dir()
+        if kind == "backgrounds":
+            return get_backgrounds_dir()
+        raise ValueError(f"Неизвестный тип медиафайлов: {kind}")
 
-            CREATE TABLE IF NOT EXISTS completed_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                topic_id TEXT NOT NULL,
-                subject_id TEXT NOT NULL,
-                score INTEGER NOT NULL,
-                xp_earned INTEGER NOT NULL DEFAULT 0,
-                completed_at TEXT NOT NULL,
-                notes TEXT NOT NULL DEFAULT '',
-                FOREIGN KEY (topic_id) REFERENCES topics(id) ON DELETE CASCADE,
-                FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE
-            );
+    def list_remote_media(self, kind: str) -> list[dict[str, Any]]:
+        data = self._request("GET", f"/api/files/{kind}")
+        return list(data.get("files", []))
 
-            CREATE TABLE IF NOT EXISTS user_profile (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                nickname TEXT NOT NULL DEFAULT 'Ученик 7 класса',
-                avatar_path TEXT NOT NULL DEFAULT '',
-                avatar_color TEXT NOT NULL DEFAULT '#6229EE',
-                xp INTEGER NOT NULL DEFAULT 0,
-                level INTEGER NOT NULL DEFAULT 1,
-                coins INTEGER NOT NULL DEFAULT 0,
-                total_coins_earned INTEGER NOT NULL DEFAULT 0,
-                streak_days INTEGER NOT NULL DEFAULT 0,
-                best_streak INTEGER NOT NULL DEFAULT 0,
-                last_study_date TEXT NOT NULL DEFAULT '',
-                onboarding_done INTEGER NOT NULL DEFAULT 0
-            );
+    def upload_media_file(self, kind: str, local_path: str | Path) -> str:
+        """Загружает локальную картинку на сервер и кэширует её в local_data/<kind>."""
+        src = Path(local_path)
+        if not src.is_file():
+            raise ValueError(f"Файл не найден: {src}")
+        with src.open("rb") as fh:
+            data = self._request(
+                "POST",
+                f"/api/files/{kind}",
+                files={"file": (src.name, fh, "application/octet-stream")},
+            )
+        filename = str(data["filename"])
+        cache_dir = self._get_media_cache_dir(kind)
+        cache_path = cache_dir / filename
+        try:
+            if not cache_path.is_file() or src.resolve() != cache_path.resolve():
+                shutil.copy2(src, cache_path)
+        except Exception:
+            pass
+        return filename
 
-            CREATE TABLE IF NOT EXISTS coin_transactions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at TEXT NOT NULL,
-                amount INTEGER NOT NULL,
-                source TEXT NOT NULL,
-                description TEXT NOT NULL DEFAULT ''
-            );
+    def ensure_media_cached(self, kind: str, remote_ref: Optional[str]) -> str:
+        """Гарантирует наличие файла в локальном кэше и возвращает локальный путь."""
+        if not remote_ref:
+            return ""
+        raw = str(remote_ref).strip()
+        if not raw:
+            return ""
+        filename = _extract_media_filename(raw)
+        if not filename:
+            return raw if Path(raw).is_file() else ""
 
-            CREATE TABLE IF NOT EXISTS shop_purchases (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                item_id TEXT NOT NULL,
-                category TEXT NOT NULL,
-                title TEXT NOT NULL,
-                value_label TEXT NOT NULL,
-                price INTEGER NOT NULL,
-                coupon_code TEXT NOT NULL,
-                purchased_at TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'active'
-            );
+        cache_dir = self._get_media_cache_dir(kind)
+        local_file = cache_dir / filename
+        if local_file.is_file() and local_file.stat().st_size > 0:
+            return str(local_file)
 
-            CREATE TABLE IF NOT EXISTS user_achievements (
-                code TEXT PRIMARY KEY,
-                unlocked_at TEXT NOT NULL,
-                reward_coins INTEGER NOT NULL DEFAULT 0
-            );
-
-            CREATE TABLE IF NOT EXISTS app_settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            """
+        resp = self._request(
+            "GET",
+            f"/api/files/{kind}/{quote(filename, safe='')}",
+            expect_json=False,
+            allow_404=True,
         )
-        self.conn.commit()
+        if resp is None:
+            return raw if Path(raw).is_file() else ""
 
-    def _run_migrations(self) -> None:
-        """Безопасные миграции существующей локальной БД без потери данных."""
-        cur = self.conn.cursor()
-
-        def has_column(table: str, col: str) -> bool:
-            cols = [row["name"] for row in cur.execute(f"PRAGMA table_info({table})").fetchall()]
-            return col in cols
-
-        if not has_column("topics", "admin_grade"):
-            cur.execute("ALTER TABLE topics ADD COLUMN admin_grade INTEGER")
-        if not has_column("topics", "admin_comment"):
-            cur.execute("ALTER TABLE topics ADD COLUMN admin_comment TEXT NOT NULL DEFAULT ''")
-        if not has_column("weekly_template", "task_text"):
-            cur.execute("ALTER TABLE weekly_template ADD COLUMN task_text TEXT NOT NULL DEFAULT ''")
-        if not has_column("daily_plan", "task_text"):
-            cur.execute("ALTER TABLE daily_plan ADD COLUMN task_text TEXT NOT NULL DEFAULT ''")
-        if not has_column("topic_subtasks", "textbook_id"):
-            cur.execute("ALTER TABLE topic_subtasks ADD COLUMN textbook_id TEXT")
-        if not has_column("weekly_template_subtasks", "textbook_id"):
-            cur.execute("ALTER TABLE weekly_template_subtasks ADD COLUMN textbook_id TEXT")
-        if not has_column("daily_plan_subtasks", "textbook_id"):
-            cur.execute("ALTER TABLE daily_plan_subtasks ADD COLUMN textbook_id TEXT")
-        if not has_column("daily_plan_subtasks", "completed_at"):
-            cur.execute("ALTER TABLE daily_plan_subtasks ADD COLUMN completed_at TEXT NOT NULL DEFAULT ''")
-        if not has_column("daily_plan_subtasks", "coins_awarded"):
-            cur.execute("ALTER TABLE daily_plan_subtasks ADD COLUMN coins_awarded INTEGER NOT NULL DEFAULT 0")
-        if not has_column("user_profile", "coins"):
-            cur.execute("ALTER TABLE user_profile ADD COLUMN coins INTEGER NOT NULL DEFAULT 0")
-        if not has_column("user_profile", "total_coins_earned"):
-            cur.execute("ALTER TABLE user_profile ADD COLUMN total_coins_earned INTEGER NOT NULL DEFAULT 0")
-        self.conn.commit()
-
-    def _seed_if_empty(self) -> None:
-        cur = self.conn.cursor()
-        count = cur.execute("SELECT COUNT(*) FROM subjects").fetchone()[0]
-        if count == 0:
-            cur.executemany(
-                """
-                INSERT INTO subjects (id, name, short_name, priority, lessons_per_week, color, icon, sort_order)
-                VALUES (:id, :name, :short_name, :priority, :lessons_per_week, :color, :icon, :sort_order)
-                """,
-                SEED_SUBJECTS,
-            )
-            cur.executemany(
-                """
-                INSERT INTO textbooks (id, subject_id, title, authors, publisher, year_info, fpu_status)
-                VALUES (:id, :subject_id, :title, :authors, :publisher, :year_info, :fpu_status)
-                """,
-                SEED_TEXTBOOKS,
-            )
-            cur.executemany(
-                """
-                INSERT INTO topics (id, subject_id, textbook_id, order_index, title, paragraphs, month_plan)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                SEED_TOPICS,
-            )
-            for weekday, items in DEFAULT_WEEKLY_MATRIX.items():
-                for slot_num, subj_id in items:
-                    cur.execute(
-                        "INSERT INTO weekly_template (weekday, slot_number, subject_id, task_text) VALUES (?, ?, ?, '')",
-                        (weekday, slot_num, subj_id),
-                    )
-
-        # Профиль по умолчанию
-        if cur.execute("SELECT COUNT(*) FROM user_profile").fetchone()[0] == 0:
-            cur.execute("INSERT INTO user_profile (id) VALUES (1)")
-
-        # Настройки по умолчанию
-        pwd_hash, pwd_salt = hash_password("1234")
-        defaults = {
-            "admin_password_hash": pwd_hash,
-            "admin_password_salt": pwd_salt,
-            "manual_datetime_enabled": "0",
-            "manual_datetime_iso": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "notifications_enabled": "1",
-            "notify_breakfast": "1",
-            "notify_lessons": "1",
-            "notify_lunch": "1",
-            "notify_minutes_before": "5",
-            "review_threshold": "3",
-            "schedule_start_date": STUDY_START_DATE.isoformat(),
-            "schedule_review_start_date": REVIEW_START_DATE.isoformat(),
-            "schedule_end_date": STUDY_END_DATE.isoformat(),
-            "custom_bg_path": "",
-            "custom_bg_overlay": "38",
-        }
-        for k, v in defaults.items():
-            cur.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)", (k, v))
-
-        self.conn.commit()
-
-    def _run_post_seed_migrations(self) -> None:
-        """
-        Одноразовые миграции данных после инициализации таблиц:
-        1) Старая очистка дублей тем и восстановление статусов review (v2).
-        2) Переход на производственный календарь РФ (v3).
-        3) Блочное распределение основного курса и мартовское повторение (v4).
-        4) Перенос даты старта расписания на 03.12.2026 (v5) с сохранением
-           уже завершённых уроков, оценок, ручных заданий и подзадач.
-        """
-        cur = self.conn.cursor()
-
-        if self.get_setting("schedule_dedup_v2_migrated", "0") != "1":
-            threshold = self.get_review_threshold()
-            all_topics = cur.execute("SELECT id, status, last_score, admin_grade FROM topics").fetchall()
-            for row in all_topics:
-                tid = row["id"]
-                ag = row["admin_grade"]
-                hist = cur.execute(
-                    "SELECT score, completed_at FROM completed_history WHERE topic_id = ? ORDER BY id DESC LIMIT 1",
-                    (tid,),
-                ).fetchone()
-                if hist:
-                    latest_score = int(hist["score"])
-                    correct_status = self._resolve_topic_status(latest_score, ag)
-                    cur.execute(
-                        "UPDATE topics SET status = ?, last_score = ?, completed_at = ? WHERE id = ?",
-                        (correct_status, latest_score, hist["completed_at"], tid),
-                    )
-                elif row["last_score"] is not None or ag is not None:
-                    correct_status = self._resolve_topic_status(row["last_score"], ag)
-                    cur.execute("UPDATE topics SET status = ? WHERE id = ?", (correct_status, tid))
-
-            cur.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('schedule_dedup_v2_migrated', '1')")
-            self.conn.commit()
-
-        if self.get_setting("calendar_rf_seq_v3_migrated", "0") != "1":
-            cur.execute(
-                "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('schedule_start_date', ?)",
-                (STUDY_START_DATE.isoformat(),),
-            )
-            cur.execute(
-                "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('schedule_end_date', ?)",
-                (STUDY_END_DATE.isoformat(),),
-            )
-
-            uncompleted_rows = cur.execute(
-                "SELECT id, plan_date, slot_number, task_text FROM daily_plan WHERE completed = 0"
-            ).fetchall()
-
-            ids_to_delete: list[int] = []
-            for row in uncompleted_rows:
+        tmp_file = cache_dir / f".{filename}.{secrets.token_hex(4)}.tmp"
+        try:
+            tmp_file.write_bytes(resp.content)
+            os.replace(tmp_file, local_file)
+        finally:
+            if tmp_file.exists():
                 try:
-                    d = date.fromisoformat(row["plan_date"])
-                except Exception:
-                    ids_to_delete.append(int(row["id"]))
-                    continue
+                    tmp_file.unlink()
+                except OSError:
+                    pass
+        return str(local_file)
 
-                if not is_study_day(d):
-                    ids_to_delete.append(int(row["id"]))
-                    continue
+    def _prepare_media_ref_for_upload(self, kind: str, raw_path: str) -> str:
+        cleaned = str(raw_path or "").strip()
+        if not cleaned:
+            return ""
+        candidate = Path(cleaned)
+        if candidate.is_file():
+            return self.upload_media_file(kind, candidate)
+        return _extract_media_filename(cleaned) or cleaned
 
-                has_text = bool((row["task_text"] or "").strip())
-                sub_cnt = cur.execute(
-                    "SELECT COUNT(*) FROM daily_plan_subtasks WHERE plan_id = ?",
-                    (int(row["id"]),),
-                ).fetchone()[0]
-                if not has_text and sub_cnt == 0:
-                    ids_to_delete.append(int(row["id"]))
-
-            for pid in ids_to_delete:
-                cur.execute("DELETE FROM daily_plan WHERE id = ?", (pid,))
-
-            cur.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('calendar_rf_seq_v3_migrated', '1')")
-            self.conn.commit()
-
-        if self.get_setting("schedule_blocks_review_v4_migrated", "0") != "1":
-            cur.execute(
-                "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('schedule_review_start_date', ?)",
-                (REVIEW_START_DATE.isoformat(),),
-            )
-            uncompleted_rows = cur.execute(
-                "SELECT id, plan_date, task_text FROM daily_plan WHERE completed = 0"
-            ).fetchall()
-            ids_to_delete_v4: list[int] = []
-            for row in uncompleted_rows:
-                try:
-                    d = date.fromisoformat(row["plan_date"])
-                except Exception:
-                    ids_to_delete_v4.append(int(row["id"]))
-                    continue
-
-                if not is_study_day(d):
-                    ids_to_delete_v4.append(int(row["id"]))
-                    continue
-
-                has_text = bool((row["task_text"] or "").strip())
-                sub_cnt = cur.execute(
-                    "SELECT COUNT(*) FROM daily_plan_subtasks WHERE plan_id = ?",
-                    (int(row["id"]),),
-                ).fetchone()[0]
-                if not has_text and sub_cnt == 0:
-                    ids_to_delete_v4.append(int(row["id"]))
-
-            for pid in ids_to_delete_v4:
-                cur.execute("DELETE FROM daily_plan WHERE id = ?", (pid,))
-
-            cur.execute(
-                "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('schedule_blocks_review_v4_migrated', '1')"
-            )
-            self.conn.commit()
-
-        if self.get_setting("schedule_start_20261203_v5_migrated", "0") != "1":
-            cur.execute(
-                "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('schedule_start_date', ?)",
-                (STUDY_START_DATE.isoformat(),),
-            )
-            # Удаляем незавершённые уроки до новой даты старта 03.12.2026, а также
-            # пересобираем незавершённые слоты без ручных текстов/подзадач под новый старт
-            uncompleted_rows = cur.execute(
-                "SELECT id, plan_date, task_text FROM daily_plan WHERE completed = 0"
-            ).fetchall()
-            ids_to_delete_v5: list[int] = []
-            for row in uncompleted_rows:
-                try:
-                    d = date.fromisoformat(row["plan_date"])
-                except Exception:
-                    ids_to_delete_v5.append(int(row["id"]))
-                    continue
-
-                if d < STUDY_START_DATE or not is_study_day(d):
-                    ids_to_delete_v5.append(int(row["id"]))
-                    continue
-
-                has_text = bool((row["task_text"] or "").strip())
-                sub_cnt = cur.execute(
-                    "SELECT COUNT(*) FROM daily_plan_subtasks WHERE plan_id = ?",
-                    (int(row["id"]),),
-                ).fetchone()[0]
-                if not has_text and sub_cnt == 0:
-                    ids_to_delete_v5.append(int(row["id"]))
-
-            for pid in ids_to_delete_v5:
-                cur.execute("DELETE FROM daily_plan WHERE id = ?", (pid,))
-
-            # Гарантируем, что темы с оценкой администратора 1 или 2 имеют статус 'review'
-            cur.execute(
-                "UPDATE topics SET status = 'review' WHERE admin_grade IS NOT NULL AND admin_grade IN (1, 2)"
-            )
-            cur.execute(
-                "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('schedule_start_20261203_v5_migrated', '1')"
-            )
-            self.conn.commit()
+    def sync_all_media(self) -> dict[str, int]:
+        """Скачивает в локальный кэш все отсутствующие аватарки и фоны с сервера."""
+        downloaded = {"avatars": 0, "backgrounds": 0}
+        for kind in ("avatars", "backgrounds"):
+            cache_dir = self._get_media_cache_dir(kind)
+            for item in self.list_remote_media(kind):
+                fname = str(item.get("filename") or "")
+                if fname and not (cache_dir / fname).is_file():
+                    self.ensure_media_cached(kind, fname)
+                    downloaded[kind] += 1
+        return downloaded
 
     # ------------------------------------------------------------------
     # Настройки, время, календарь РФ и пароль
     # ------------------------------------------------------------------
+
     def get_day_info(self, target_date: date) -> dict[str, Any]:
         return get_day_info(target_date)
 
@@ -934,91 +851,19 @@ class StudyDatabase:
         return get_template_weekday(target_date)
 
     def get_setting(self, key: str, default: str = "") -> str:
-        row = self.conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
-        return row["value"] if row else default
+        data = self._request("GET", f"/api/settings/{quote(str(key), safe='')}", params={"default": default})
+        return str(data.get("value", default))
 
     def set_setting(self, key: str, value: str) -> None:
-        self.conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)", (key, str(value)))
-        self.conn.commit()
+        self._request("PUT", f"/api/settings/{quote(str(key), safe='')}", json_body={"value": str(value)})
 
     def get_review_threshold(self) -> int:
-        try:
-            return max(2, min(5, int(self.get_setting("review_threshold", "3"))))
-        except Exception:
-            return 3
-
-    def _resolve_topic_status(
-        self,
-        student_score: Optional[int],
-        admin_grade: Optional[int],
-        fallback_status: str = "not_started",
-    ) -> str:
-        """
-        Вычисляет итоговый статус темы.
-        Правило приоритета: если оценка администратора 1 или 2 (1 <= admin_grade <= 2),
-        тема всегда получает статус 'review' независимо от оценки ученика.
-        """
-        if admin_grade is not None and 1 <= int(admin_grade) <= 2:
-            return "review"
-        threshold = self.get_review_threshold()
-        if student_score is not None:
-            return "review" if int(student_score) < threshold else "completed"
-        if admin_grade is not None:
-            return "completed"
-        return fallback_status
-
-    def _ensure_topic_in_review_schedule(
-        self,
-        topic_id: str,
-        subject_id: str,
-        after_date_str: Optional[str] = None,
-    ) -> None:
-        """
-        Если мартовские слоты этапа повторений уже сгенерированы заранее,
-        гарантирует присутствие проблемной темы среди ближайших слотов повторения.
-        """
-        cur = self.conn.cursor()
-        ref_date = after_date_str or self.get_today().isoformat()
-        review_floor = max(REVIEW_START_DATE.isoformat(), ref_date)
-
-        already_in_review = cur.execute(
-            """
-            SELECT id FROM daily_plan
-            WHERE topic_id = ? AND completed = 0 AND plan_date >= ? AND plan_date > ?
-            LIMIT 1
-            """,
-            (topic_id, REVIEW_START_DATE.isoformat(), ref_date),
-        ).fetchone()
-        if already_in_review:
-            return
-
-        next_review_slot = cur.execute(
-            """
-            SELECT dp.id
-            FROM daily_plan dp
-            LEFT JOIN topics t ON t.id = dp.topic_id
-            WHERE dp.subject_id = ?
-              AND dp.completed = 0
-              AND dp.plan_date >= ?
-              AND dp.plan_date > ?
-              AND COALESCE(t.status, '') != 'review'
-            ORDER BY dp.plan_date ASC, dp.slot_number ASC
-            LIMIT 1
-            """,
-            (subject_id, review_floor, ref_date),
-        ).fetchone()
-        if next_review_slot:
-            cur.execute(
-                "UPDATE daily_plan SET topic_id = ?, is_review = 1 WHERE id = ?",
-                (topic_id, int(next_review_slot["id"])),
-            )
+        data = self._request("GET", "/api/settings-meta/review-threshold")
+        return int(data.get("review_threshold", 3))
 
     def check_admin_password(self, password: str) -> bool:
-        h = self.get_setting("admin_password_hash")
-        s = self.get_setting("admin_password_salt")
-        if not h or not s:
-            return password == "1234"
-        return verify_password(password, h, s)
+        data = self._request("POST", "/api/auth/verify", json_body={"password": password})
+        return bool(data.get("valid", False))
 
     def verify_password(self, password: str) -> bool:
         """Псевдоним для совместимости с PasswordDialog."""
@@ -1031,32 +876,24 @@ class StudyDatabase:
         password: str = "1234",
         start_iso: str = "",
     ) -> None:
-        """Сохраняет результаты мастера первого запуска (FirstRunDialog)."""
-        self.update_profile(
-            nickname=nickname.strip() or "Ученик",
-            avatar_path=avatar_path or "",
-            onboarding_done=1,
+        remote_avatar = self._prepare_media_ref_for_upload("avatars", avatar_path) if avatar_path else ""
+        self._request(
+            "POST",
+            "/api/onboarding/complete",
+            json_body={
+                "nickname": nickname,
+                "avatar_path": remote_avatar,
+                "password": password,
+                "start_iso": start_iso,
+            },
         )
-        if password:
-            self.set_admin_password(password)
-        if start_iso:
-            self.set_setting("start_date", start_iso)
 
     def set_admin_password(self, new_password: str) -> None:
-        h, s = hash_password(new_password)
-        self.set_setting("admin_password_hash", h)
-        self.set_setting("admin_password_salt", s)
+        self._request("PUT", "/api/auth/password", json_body={"new_password": new_password})
 
     def get_now(self) -> datetime:
-        """Возвращает системную или вручную заданную в настройках дату и время."""
-        if self.get_setting("manual_datetime_enabled", "0") == "1":
-            raw = self.get_setting("manual_datetime_iso", "")
-            for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M"):
-                try:
-                    return datetime.strptime(raw, fmt)
-                except ValueError:
-                    continue
-        return datetime.now()
+        data = self._request("GET", "/api/time/now")
+        return datetime.fromisoformat(str(data["now"]))
 
     def get_today(self) -> date:
         return self.get_now().date()
@@ -1064,12 +901,12 @@ class StudyDatabase:
     # ------------------------------------------------------------------
     # Профиль и геймификация
     # ------------------------------------------------------------------
+
     def get_profile(self) -> dict[str, Any]:
-        row = self.conn.execute("SELECT * FROM user_profile WHERE id = 1").fetchone()
-        profile = dict(row) if row else {}
-        total_topics = self.conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0]
-        lvl = xp_to_level_info(profile.get("xp", 0), total_topics=max(1, total_topics))
-        profile.update(lvl)
+        profile = dict(self._request("GET", "/api/profile") or {})
+        raw_avatar = str(profile.get("avatar_path") or "").strip()
+        if raw_avatar:
+            profile["avatar_path"] = self.ensure_media_cached("avatars", raw_avatar)
         return profile
 
     def update_profile(
@@ -1079,95 +916,32 @@ class StudyDatabase:
         avatar_color: Optional[str] = None,
         onboarding_done: Optional[int] = None,
     ) -> None:
-        fields: list[str] = []
-        params: list[Any] = []
-        if nickname is not None:
-            fields.append("nickname = ?")
-            params.append(nickname.strip() or "Ученик 7 класса")
+        remote_avatar: Optional[str] = None
         if avatar_path is not None:
-            fields.append("avatar_path = ?")
-            params.append(avatar_path)
-        if avatar_color is not None:
-            fields.append("avatar_color = ?")
-            params.append(avatar_color)
-        if onboarding_done is not None:
-            fields.append("onboarding_done = ?")
-            params.append(int(onboarding_done))
-        if fields:
-            self.conn.execute(f"UPDATE user_profile SET {', '.join(fields)} WHERE id = 1", params)
-            self.conn.commit()
-
-    def _recalculate_streak_and_xp(self, bonus_xp: int = 0) -> dict[str, Any]:
-        """Пересчитывает XP, уровень и серию учебных дней (с учётом праздников РФ и рабочей субботы)."""
-        cur = self.conn.cursor()
-        row = cur.execute("SELECT * FROM user_profile WHERE id = 1").fetchone()
-        current_xp = int(row["xp"]) + int(bonus_xp)
-
-        dates_rows = cur.execute(
-            "SELECT DISTINCT substr(completed_at, 1, 10) AS d FROM completed_history ORDER BY d DESC"
-        ).fetchall()
-        active_dates = {r["d"] for r in dates_rows if r["d"]}
-
-        today = self.get_today()
-        streak = 0
-        check_day = min(today, STUDY_END_DATE)
-
-        # Пропускаем все неучебные дни (выходные и праздники РФ)
-        while check_day >= STUDY_START_DATE and not is_study_day(check_day):
-            check_day -= timedelta(days=1)
-
-        if check_day >= STUDY_START_DATE:
-            if check_day.isoformat() not in active_dates:
-                # Если сегодня ещё не было отметок, проверяем предыдущий учебный день
-                prev_day = check_day - timedelta(days=1)
-                while prev_day >= STUDY_START_DATE and not is_study_day(prev_day):
-                    prev_day -= timedelta(days=1)
-                if prev_day >= STUDY_START_DATE and prev_day.isoformat() in active_dates:
-                    check_day = prev_day
-
-            while check_day >= STUDY_START_DATE and check_day.isoformat() in active_dates:
-                streak += 1
-                check_day -= timedelta(days=1)
-                while check_day >= STUDY_START_DATE and not is_study_day(check_day):
-                    check_day -= timedelta(days=1)
-
-        best_streak = max(int(row["best_streak"]), streak)
-        total_topics = cur.execute("SELECT COUNT(*) FROM topics").fetchone()[0]
-        lvl_info = xp_to_level_info(current_xp, total_topics=max(1, total_topics))
-        last_date = today.isoformat() if active_dates else row["last_study_date"]
-
-        cur.execute(
-            """
-            UPDATE user_profile
-            SET xp = ?, level = ?, streak_days = ?, best_streak = ?, last_study_date = ?
-            WHERE id = 1
-            """,
-            (current_xp, lvl_info["level"], streak, best_streak, last_date),
+            remote_avatar = self._prepare_media_ref_for_upload("avatars", avatar_path)
+        self._request(
+            "PATCH",
+            "/api/profile",
+            json_body={
+                "nickname": nickname,
+                "avatar_path": remote_avatar,
+                "avatar_color": avatar_color,
+                "onboarding_done": onboarding_done,
+            },
         )
-        self.conn.commit()
-        return self.get_profile()
+    # ------------------------------------------------------------------
+    # Запросы справочников: предметы, учебники, темы, история
+    # ------------------------------------------------------------------
 
-    # ------------------------------------------------------------------
-    # Запросы справочников: предметы, учебники, темы
-    # ------------------------------------------------------------------
     def get_subjects(self) -> list[dict[str, Any]]:
-        rows = self.conn.execute("SELECT * FROM subjects ORDER BY sort_order, name").fetchall()
-        return [dict(r) for r in rows]
+        return list(self._request("GET", "/api/subjects") or [])
 
     def get_subject_by_id(self, subject_id: str) -> Optional[dict[str, Any]]:
-        row = self.conn.execute("SELECT * FROM subjects WHERE id = ?", (subject_id,)).fetchone()
-        return dict(row) if row else None
+        res = self._request("GET", f"/api/subjects/{quote(str(subject_id), safe='')}")
+        return dict(res) if res else None
 
     def get_textbooks(self) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            """
-            SELECT b.*, s.name AS subject_name
-            FROM textbooks b
-            LEFT JOIN subjects s ON s.id = b.subject_id
-            ORDER BY s.sort_order, b.id
-            """
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return list(self._request("GET", "/api/textbooks") or [])
 
     def get_topics(
         self,
@@ -1176,156 +950,48 @@ class StudyDatabase:
         search: str = "",
         include_admin_comment: bool = False,
     ) -> list[dict[str, Any]]:
-        """
-        Возвращает список тем.
-        По умолчанию (include_admin_comment=False) поле admin_comment НЕ выбирается и НЕ передаётся
-        (строгое ограничение видимости комментария администратора для интерфейса ученика).
-        """
-        admin_comment_col = ", t.admin_comment AS admin_comment" if include_admin_comment else ""
-        sql = f"""
-            SELECT
-                t.id,
-                t.subject_id,
-                t.textbook_id,
-                t.order_index,
-                t.title,
-                t.paragraphs,
-                t.month_plan,
-                t.status,
-                t.last_score,
-                t.admin_grade,
-                t.attempts,
-                t.completed_at
-                {admin_comment_col},
-                s.name AS subject_name,
-                s.short_name AS subject_short,
-                s.color AS subject_color,
-                s.icon AS subject_icon,
-                b.title AS textbook_title,
-                b.authors AS textbook_authors,
-                COALESCE(dps.total_cnt, ts.total_cnt, 0) AS subtasks_total,
-                COALESCE(dps.done_cnt, 0) AS subtasks_done
-            FROM topics t
-            JOIN subjects s ON s.id = t.subject_id
-            LEFT JOIN textbooks b ON b.id = t.textbook_id
-            LEFT JOIN (
-                SELECT dp.topic_id, COUNT(*) AS total_cnt, SUM(s.is_done) AS done_cnt
-                FROM daily_plan_subtasks s
-                JOIN daily_plan dp ON dp.id = s.plan_id
-                WHERE dp.topic_id IS NOT NULL
-                GROUP BY dp.topic_id
-            ) dps ON dps.topic_id = t.id
-            LEFT JOIN (
-                SELECT topic_id, COUNT(*) AS total_cnt
-                FROM topic_subtasks
-                GROUP BY topic_id
-            ) ts ON ts.topic_id = t.id
-            WHERE 1 = 1
-        """
-        params: list[Any] = []
-        if subject_id and subject_id != "ALL":
-            sql += " AND t.subject_id = ?"
-            params.append(subject_id)
-        if status and status != "ALL":
-            sql += " AND t.status = ?"
-            params.append(status)
-        if search.strip():
-            like = f"%{search.strip().lower()}%"
-            sql += " AND (LOWER(t.title) LIKE ? OR LOWER(s.name) LIKE ? OR LOWER(t.paragraphs) LIKE ?)"
-            params.extend([like, like, like])
-        sql += " ORDER BY s.sort_order, t.order_index, t.id"
-        rows = self.conn.execute(sql, params).fetchall()
-        return [dict(r) for r in rows]
+        return list(
+            self._request(
+                "GET",
+                "/api/topics",
+                params={
+                    "subject_id": subject_id,
+                    "status": status,
+                    "search": search,
+                    "include_admin_comment": include_admin_comment,
+                },
+            )
+            or []
+        )
 
     def get_topic_by_id(
         self,
         topic_id: str,
         include_admin_comment: bool = False,
     ) -> Optional[dict[str, Any]]:
-        """
-        Возвращает тему по ID.
-        По умолчанию admin_comment не выбирается (для интерфейса ученика).
-        """
-        admin_comment_col = ", t.admin_comment AS admin_comment" if include_admin_comment else ""
-        row = self.conn.execute(
-            f"""
-            SELECT
-                t.id,
-                t.subject_id,
-                t.textbook_id,
-                t.order_index,
-                t.title,
-                t.paragraphs,
-                t.month_plan,
-                t.status,
-                t.last_score,
-                t.admin_grade,
-                t.attempts,
-                t.completed_at
-                {admin_comment_col},
-                t.paragraphs AS pages_ref,
-                t.month_plan AS section,
-                s.name AS subject_name,
-                s.color AS subject_color,
-                b.title AS textbook_title,
-                b.authors AS textbook_authors
-            FROM topics t
-            JOIN subjects s ON s.id = t.subject_id
-            LEFT JOIN textbooks b ON b.id = t.textbook_id
-            WHERE t.id = ?
-            """,
-            (topic_id,),
-        ).fetchone()
-        return dict(row) if row else None
+        res = self._request(
+            "GET",
+            f"/api/topics/{quote(str(topic_id), safe='')}",
+            params={"include_admin_comment": include_admin_comment},
+        )
+        return dict(res) if res else None
 
     def get_review_topics(
         self,
         subject_id: Optional[str] = None,
         include_admin_comment: bool = False,
     ) -> list[dict[str, Any]]:
-        """
-        Возвращает темы на повторении.
-        По умолчанию (include_admin_comment=False) комментарий администратора не выбирается.
-        Попадают темы со статусом 'review', с оценкой ученика ниже порога
-        или с оценкой администратора 1 или 2 (независимо от оценки ученика).
-        """
-        threshold = self.get_review_threshold()
-        admin_comment_col = ", t.admin_comment AS admin_comment" if include_admin_comment else ""
-        sql = f"""
-            SELECT
-                t.id,
-                t.subject_id,
-                t.textbook_id,
-                t.order_index,
-                t.title,
-                t.paragraphs,
-                t.month_plan,
-                t.status,
-                t.last_score,
-                t.admin_grade
-                {admin_comment_col},
-                t.attempts,
-                t.completed_at,
-                s.name AS subject_name,
-                s.color AS subject_color,
-                s.icon AS subject_icon,
-                b.title AS textbook_title,
-                b.authors AS textbook_authors
-            FROM topics t
-            JOIN subjects s ON s.id = t.subject_id
-            LEFT JOIN textbooks b ON b.id = t.textbook_id
-            WHERE (
-                t.status = 'review'
-                OR (t.last_score IS NOT NULL AND t.last_score < ?)
-                OR (t.admin_grade IS NOT NULL AND t.admin_grade IN (1, 2))
+        return list(
+            self._request(
+                "GET",
+                "/api/topics/review",
+                params={
+                    "subject_id": subject_id,
+                    "include_admin_comment": include_admin_comment,
+                },
             )
-        """
-        params: list[Any] = [threshold]
-        if subject_id and subject_id != "ALL":
-            sql += " AND t.subject_id = ?"
-            params.append(subject_id)
-        sql += " ORDER BY MIN(COALESCE(t.admin_grade, 5), COALESCE(t.last_score, 5)) ASC, s.sort_order, t.order_index"
-        return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+            or []
+        )
 
     def get_completed_topics(
         self,
@@ -1334,108 +1000,42 @@ class StudyDatabase:
         days_filter: Optional[int] = None,
         include_admin_comment: bool = False,
     ) -> list[dict[str, Any]]:
-        """Возвращает пройденные темы. По умолчанию (include_admin_comment=False) без admin_comment."""
-        admin_comment_col = ", t.admin_comment AS admin_comment" if include_admin_comment else ""
-        sql = f"""
-            SELECT
-                t.id,
-                t.subject_id,
-                t.textbook_id,
-                t.order_index,
-                t.title,
-                t.paragraphs,
-                t.month_plan,
-                t.status,
-                t.last_score,
-                t.admin_grade
-                {admin_comment_col},
-                t.attempts,
-                t.completed_at,
-                s.name AS subject_name,
-                s.color AS subject_color,
-                s.icon AS subject_icon,
-                b.title AS textbook_title,
-                COALESCE(st.total_cnt, 0) AS subtasks_total,
-                COALESCE(st.done_cnt, 0) AS subtasks_done
-            FROM topics t
-            JOIN subjects s ON s.id = t.subject_id
-            LEFT JOIN textbooks b ON b.id = t.textbook_id
-            LEFT JOIN (
-                SELECT dp.topic_id, COUNT(*) AS total_cnt, SUM(s.is_done) AS done_cnt
-                FROM daily_plan_subtasks s
-                JOIN daily_plan dp ON dp.id = s.plan_id
-                WHERE dp.topic_id IS NOT NULL
-                GROUP BY dp.topic_id
-            ) st ON st.topic_id = t.id
-            WHERE t.last_score IS NOT NULL AND t.last_score >= ?
-        """
-        params: list[Any] = [int(min_score)]
-        if subject_id and subject_id != "ALL":
-            sql += " AND t.subject_id = ?"
-            params.append(subject_id)
-        if days_filter is not None and days_filter > 0:
-            cutoff = (self.get_now() - timedelta(days=days_filter)).strftime("%Y-%m-%d")
-            sql += " AND substr(COALESCE(t.completed_at, ''), 1, 10) >= ?"
-            params.append(cutoff)
-        sql += " ORDER BY COALESCE(t.completed_at, '') DESC, s.sort_order, t.order_index"
-        return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+        return list(
+            self._request(
+                "GET",
+                "/api/topics/completed",
+                params={
+                    "subject_id": subject_id,
+                    "min_score": int(min_score),
+                    "days_filter": int(days_filter) if days_filter is not None else None,
+                    "include_admin_comment": include_admin_comment,
+                },
+            )
+            or []
+        )
 
     def get_completed_history(
         self,
         limit: int = 500,
         include_admin_comment: bool = False,
     ) -> list[dict[str, Any]]:
-        """Возвращает историю прохождения тем. Поле admin_comment включается только при include_admin_comment=True."""
-        admin_comment_col = ", t.admin_comment AS admin_comment" if include_admin_comment else ""
-        rows = self.conn.execute(
-            f"""
-            SELECT
-                h.*,
-                t.title AS topic_title,
-                t.paragraphs AS topic_paragraphs,
-                t.admin_grade AS admin_grade
-                {admin_comment_col},
-                s.name AS subject_name,
-                s.color AS subject_color,
-                COALESCE(st.total_cnt, 0) AS subtasks_total,
-                COALESCE(st.done_cnt, 0) AS subtasks_done
-            FROM completed_history h
-            JOIN topics t ON t.id = h.topic_id
-            JOIN subjects s ON s.id = h.subject_id
-            LEFT JOIN (
-                SELECT dp.topic_id, COUNT(*) AS total_cnt, SUM(sub.is_done) AS done_cnt
-                FROM daily_plan_subtasks sub
-                JOIN daily_plan dp ON dp.id = sub.plan_id
-                WHERE dp.topic_id IS NOT NULL
-                GROUP BY dp.topic_id
-            ) st ON st.topic_id = h.topic_id
-            ORDER BY h.completed_at DESC, h.id DESC
-            LIMIT ?
-            """,
-            (int(limit),),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return list(
+            self._request(
+                "GET",
+                "/api/history",
+                params={
+                    "limit": int(limit),
+                    "include_admin_comment": include_admin_comment,
+                },
+            )
+            or []
+        )
+    # ------------------------------------------------------------------
+    # Расписание: недельный шаблон, автогенерация дня, оценки и подзадачи
+    # ------------------------------------------------------------------
 
-    # ------------------------------------------------------------------
-    # Расписание: недельный шаблон и автогенерация дня (строгая очередь повторов)
-    # ------------------------------------------------------------------
     def get_weekly_template(self) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            """
-            SELECT wt.weekday, wt.slot_number, wt.subject_id, wt.task_text,
-                   s.name AS subject_name, s.color AS subject_color, s.icon AS subject_icon,
-                   COALESCE(st.cnt, 0) AS subtasks_count
-            FROM weekly_template wt
-            JOIN subjects s ON s.id = wt.subject_id
-            LEFT JOIN (
-                SELECT weekday, slot_number, COUNT(*) AS cnt
-                FROM weekly_template_subtasks
-                GROUP BY weekday, slot_number
-            ) st ON st.weekday = wt.weekday AND st.slot_number = wt.slot_number
-            ORDER BY wt.weekday, wt.slot_number
-            """
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return list(self._request("GET", "/api/weekly-template") or [])
 
     def set_weekly_slot(
         self,
@@ -1444,424 +1044,51 @@ class StudyDatabase:
         subject_id: str,
         task_text: Optional[str] = None,
     ) -> None:
-        if task_text is None:
-            existing = self.conn.execute(
-                "SELECT task_text FROM weekly_template WHERE weekday = ? AND slot_number = ?",
-                (int(weekday), int(slot_number)),
-            ).fetchone()
-            clean_text = existing["task_text"] if existing else ""
-        else:
-            clean_text = sanitize_task_text(task_text)
-
-        self.conn.execute(
-            """
-            INSERT INTO weekly_template (weekday, slot_number, subject_id, task_text)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(weekday, slot_number)
-            DO UPDATE SET subject_id = excluded.subject_id, task_text = excluded.task_text
-            """,
-            (int(weekday), int(slot_number), subject_id, clean_text),
+        self._request(
+            "PUT",
+            f"/api/weekly-template/{int(weekday)}/{int(slot_number)}",
+            json_body={"subject_id": subject_id, "task_text": task_text},
         )
-        self.conn.commit()
-
-    def _count_main_period_lessons_for_subject(self, subject_id: str) -> int:
-        """Считает число уроков предмета в основном периоде (03.12.2026 — 26.02.2027) по текущей матрице."""
-        cur = self.conn.cursor()
-        rows = cur.execute(
-            "SELECT weekday, COUNT(*) AS cnt FROM weekly_template WHERE subject_id = ? GROUP BY weekday",
-            (subject_id,),
-        ).fetchall()
-        per_weekday = {int(r["weekday"]): int(r["cnt"]) for r in rows}
-        if not per_weekday:
-            return 0
-
-        total = 0
-        d = STUDY_START_DATE
-        while d < REVIEW_START_DATE:
-            tpl_wd = get_template_weekday(d)
-            if tpl_wd is not None:
-                total += per_weekday.get(tpl_wd, 0)
-            d += timedelta(days=1)
-        return total
-
-    def _build_main_period_topic_sequence(
-        self,
-        subject_id: str,
-        all_topics: list[Any],
-    ) -> list[str]:
-        """
-        Формирует последовательность тем для основного периода (03.12.2026 — 26.02.2027):
-        каждая тема занимает непрерывный блок уроков (обычно 2–6 уроков, не более MAX_MAIN_BLOCK_LESSONS)
-        без повторов, чтобы к началу мартовского этапа все темы предмета были пройдены по порядку.
-        """
-        n = len(all_topics)
-        if n == 0:
-            return []
-
-        m = self._count_main_period_lessons_for_subject(subject_id)
-        if m <= n:
-            return [t["id"] for t in all_topics]
-
-        seq: list[str] = []
-        for idx, t in enumerate(all_topics):
-            start_pos = (idx * m) // n
-            end_pos = ((idx + 1) * m) // n
-            block_len = max(1, min(MAX_MAIN_BLOCK_LESSONS, end_pos - start_pos))
-            seq.extend([t["id"]] * block_len)
-        return seq
-
-    def _pick_review_topic_for_slot(
-        self,
-        subject_id: str,
-        target_date: date,
-        slot_number: int,
-        used_today: set[str],
-        all_topics: list[Any],
-    ) -> tuple[Optional[str], int]:
-        """
-        Выбирает тему для этапа повторений (01.03.2027 — 30.03.2027):
-        строго по 1 теме на урок каждый день (без растягивания на блоки и без повтора подряд).
-        Внутри одного круга повторений приоритет имеют темы с оценками 1–2 (ученика или админа),
-        затем оценки на пороге (3), затем остальные темы по порядку order_index.
-        """
-        if not all_topics:
-            return None, 1
-
-        cur = self.conn.cursor()
-        threshold = self.get_review_threshold()
-        date_str = target_date.isoformat()
-        review_start_str = REVIEW_START_DATE.isoformat()
-
-        # Сколько раз каждая тема уже появлялась на этапе повторений до текущего слота
-        count_rows = cur.execute(
-            """
-            SELECT topic_id, COUNT(*) AS cnt
-            FROM daily_plan
-            WHERE subject_id = ?
-              AND topic_id IS NOT NULL
-              AND plan_date >= ?
-              AND (plan_date < ? OR (plan_date = ? AND slot_number < ?))
-            GROUP BY topic_id
-            """,
-            (subject_id, review_start_str, date_str, date_str, int(slot_number)),
-        ).fetchall()
-        review_counts: dict[str, int] = {r["topic_id"]: int(r["cnt"]) for r in count_rows}
-
-        # Последняя тема этого предмета на предыдущем уроке (защита от 2 дней подряд)
-        last_prev_row = cur.execute(
-            """
-            SELECT topic_id FROM daily_plan
-            WHERE subject_id = ?
-              AND topic_id IS NOT NULL
-              AND (plan_date < ? OR (plan_date = ? AND slot_number < ?))
-            ORDER BY plan_date DESC, slot_number DESC
-            LIMIT 1
-            """,
-            (subject_id, date_str, date_str, int(slot_number)),
-        ).fetchone()
-        last_prev_tid = last_prev_row["topic_id"] if last_prev_row else None
-
-        candidates: list[tuple[int, int, int, str]] = []
-        for idx, t in enumerate(all_topics):
-            tid = t["id"]
-            rev_cnt = review_counts.get(tid, 0)
-            score_val = int(t["last_score"]) if t["last_score"] is not None else None
-            admin_val = int(t["admin_grade"]) if t["admin_grade"] is not None else None
-            if (
-                t["status"] == "review"
-                or (score_val is not None and score_val < threshold)
-                or (admin_val is not None and 1 <= admin_val <= 2)
-            ):
-                priority_tier = 0  # Проблемные темы (оценка ученика или админа 1–2)
-            elif (score_val is not None and score_val == threshold) or (admin_val is not None and admin_val == 3):
-                priority_tier = 1  # Закрепление (оценка 3)
-            else:
-                priority_tier = 2  # Плановое повторение по порядку
-            candidates.append((rev_cnt, priority_tier, idx, tid))
-
-        pool = [c for c in candidates if c[3] not in used_today]
-        if not pool:
-            pool = list(candidates)
-
-        if len(pool) > 1 and last_prev_tid is not None:
-            min_cnt = min(c[0] for c in pool)
-            non_consecutive = [c for c in pool if c[0] == min_cnt and c[3] != last_prev_tid]
-            if non_consecutive:
-                non_consecutive.sort(key=lambda x: (x[0], x[1], x[2]))
-                return non_consecutive[0][3], 1
-
-        pool.sort(key=lambda x: (x[0], x[1], x[2]))
-        return pool[0][3], 1
-
-    def _pick_next_topic_for_slot(
-        self,
-        subject_id: str,
-        target_date: date,
-        slot_number: int,
-        used_today: set[str],
-    ) -> tuple[Optional[str], int]:
-        """
-        Выбирает тему для урока в зависимости от этапа обучения:
-        1) Основной курс (03.12.2026 — 26.02.2027):
-           каждая тема занимает блок из 2–6 уроков подряд (без повторов, is_review = 0),
-           чтобы все темы предмета завершились ровно к началу марта.
-        2) Этап повторений (01.03.2027 — 30.03.2027, последние 4 недели):
-           строго по 1 теме на урок каждый день (is_review = 1), без повтора подряд,
-           с приоритетом тем на повторение (оценки 1–2 ученика/админа → 3 → остальные по порядку).
-        """
-        cur = self.conn.cursor()
-        all_topics = cur.execute(
-            """
-            SELECT id, status, last_score, admin_grade, order_index
-            FROM topics
-            WHERE subject_id = ?
-            ORDER BY order_index, id
-            """,
-            (subject_id,),
-        ).fetchall()
-        if not all_topics:
-            return None, 0
-
-        # Этап повторений (последние 4 недели: март 2027) — по 1 теме на урок каждый день
-        if is_review_period(target_date):
-            return self._pick_review_topic_for_slot(
-                subject_id, target_date, slot_number, used_today, all_topics
-            )
-
-        # Основной период (03.12.2026 — 26.02.2027) — блоки по 2–6 уроков на тему без повторов
-        date_str = target_date.isoformat()
-        start_str = STUDY_START_DATE.isoformat()
-        review_start_str = REVIEW_START_DATE.isoformat()
-
-        lesson_index = int(
-            cur.execute(
-                """
-                SELECT COUNT(*) FROM daily_plan
-                WHERE subject_id = ?
-                  AND plan_date >= ?
-                  AND plan_date < ?
-                  AND (plan_date < ? OR (plan_date = ? AND slot_number < ?))
-                """,
-                (subject_id, start_str, review_start_str, date_str, date_str, int(slot_number)),
-            ).fetchone()[0]
-        )
-
-        seq = self._build_main_period_topic_sequence(subject_id, all_topics)
-        if lesson_index < len(seq):
-            return seq[lesson_index], 0
-
-        # Если админ существенно сократил список тем и все блоки <= 6 уроков уже исчерпаны,
-        # плавно переходим на режим повторения по 1 теме на урок
-        return self._pick_review_topic_for_slot(
-            subject_id, target_date, slot_number, used_today, all_topics
-        )
-
-    def _ensure_single_study_day(self, target_date: date) -> None:
-        """Заполняет недостающие слоты одного конкретного учебного дня без рекурсии."""
-        tpl_weekday = get_template_weekday(target_date)
-        if tpl_weekday is None:
-            return
-
-        date_str = target_date.isoformat()
-        cur = self.conn.cursor()
-
-        existing = cur.execute(
-            "SELECT slot_number, topic_id FROM daily_plan WHERE plan_date = ?",
-            (date_str,),
-        ).fetchall()
-        existing_slots = {int(r["slot_number"]) for r in existing}
-        used_today: set[str] = {r["topic_id"] for r in existing if r["topic_id"]}
-
-        tpl_rows = cur.execute(
-            "SELECT slot_number, subject_id, task_text FROM weekly_template WHERE weekday = ? ORDER BY slot_number",
-            (tpl_weekday,),
-        ).fetchall()
-
-        inserted_any = False
-        for row in tpl_rows:
-            slot_num = int(row["slot_number"])
-            if slot_num in existing_slots:
-                continue
-            subj_id = row["subject_id"]
-            tpl_task_text = sanitize_task_text(row["task_text"])
-            topic_id, is_review = self._pick_next_topic_for_slot(subj_id, target_date, slot_num, used_today)
-            if topic_id:
-                used_today.add(topic_id)
-            cur.execute(
-                """
-                INSERT INTO daily_plan (plan_date, slot_number, subject_id, topic_id, is_review, task_text)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (date_str, slot_num, subj_id, topic_id, is_review, tpl_task_text),
-            )
-            new_plan_id = int(cur.lastrowid)
-            # Копируем шаблонные подзадачи слота и/или подзадачи самой темы в daily_plan_subtasks
-            tpl_subs = cur.execute(
-                """
-                SELECT title, textbook_id FROM weekly_template_subtasks
-                WHERE weekday = ? AND slot_number = ?
-                ORDER BY sort_order, id
-                LIMIT ?
-                """,
-                (tpl_weekday, slot_num, MAX_LESSON_SUBTASKS),
-            ).fetchall()
-            if tpl_subs:
-                for idx, sr in enumerate(tpl_subs):
-                    cur.execute(
-                        """
-                        INSERT INTO daily_plan_subtasks (plan_id, title, textbook_id, sort_order, is_done)
-                        VALUES (?, ?, ?, ?, 0)
-                        """,
-                        (new_plan_id, sr["title"], sr["textbook_id"], idx),
-                    )
-            elif topic_id:
-                topic_subs = cur.execute(
-                    """
-                    SELECT title, textbook_id FROM topic_subtasks
-                    WHERE topic_id = ?
-                    ORDER BY sort_order, id
-                    LIMIT ?
-                    """,
-                    (topic_id, MAX_LESSON_SUBTASKS),
-                ).fetchall()
-                for idx, sr in enumerate(topic_subs):
-                    cur.execute(
-                        """
-                        INSERT INTO daily_plan_subtasks (plan_id, title, textbook_id, sort_order, is_done)
-                        VALUES (?, ?, ?, ?, 0)
-                        """,
-                        (new_plan_id, sr["title"], sr["textbook_id"], idx),
-                    )
-            inserted_any = True
-
-        if inserted_any:
-            self.conn.commit()
 
     def ensure_daily_schedule(
         self,
         target_date: date,
         include_admin_comment: bool = False,
     ) -> list[dict[str, Any]]:
-        """
-        Возвращает расписание на указанную дату.
-        Для выходных, праздников РФ и дат вне периода 03.12.2026–30.03.2027 возвращает [].
-        Для рабочих дней (включая перенесённую рабочую субботу 20.02.2027) гарантирует
-        хронологическую генерацию всех учебных дней от STUDY_START_DATE до target_date,
-        чтобы очередь новых и повторных тем всегда оставалась строго последовательной.
-        """
-        if not is_study_day(target_date):
-            return []
-
-        date_str = target_date.isoformat()
-        cur = self.conn.cursor()
-
-        # Проверяем, заполнена ли уже запрошенная дата целиком
-        tpl_weekday = get_template_weekday(target_date)
-        expected_cnt = cur.execute(
-            "SELECT COUNT(*) FROM weekly_template WHERE weekday = ?",
-            (tpl_weekday,),
-        ).fetchone()[0]
-        actual_cnt = cur.execute(
-            "SELECT COUNT(*) FROM daily_plan WHERE plan_date = ?",
-            (date_str,),
-        ).fetchone()[0]
-
-        if actual_cnt < expected_cnt:
-            # Проходим хронологически все учебные дни от начала обучения до target_date,
-            # чтобы прыжок в будущее не нарушал порядок очереди тем
-            d = STUDY_START_DATE
-            while d <= target_date:
-                if is_study_day(d):
-                    self._ensure_single_study_day(d)
-                d += timedelta(days=1)
-
-        return self.get_daily_plan(target_date, include_admin_comment=include_admin_comment)
+        return list(
+            self._request(
+                "POST",
+                f"/api/schedule/day/{_to_iso_date(target_date)}/ensure",
+                params={"include_admin_comment": include_admin_comment},
+            )
+            or []
+        )
 
     def get_daily_plan(
         self,
         target_date: date,
         include_admin_comment: bool = False,
     ) -> list[dict[str, Any]]:
-        """Возвращает уроки дня. По умолчанию (include_admin_comment=False) строго без admin_comment."""
-        date_str = target_date.isoformat()
-        admin_comment_col = ", t.admin_comment AS admin_comment" if include_admin_comment else ""
-        rows = self.conn.execute(
-            f"""
-            SELECT
-                dp.*,
-                s.name AS subject_name,
-                s.short_name AS subject_short,
-                s.color AS subject_color,
-                s.icon AS subject_icon,
-                t.title AS topic_title,
-                t.paragraphs AS topic_paragraphs,
-                t.paragraphs AS pages_ref,
-                t.month_plan AS section,
-                t.status AS topic_status,
-                t.last_score AS topic_last_score,
-                t.admin_grade AS admin_grade
-                {admin_comment_col},
-                b.title AS textbook_title,
-                b.authors AS textbook_authors,
-                COALESCE(dps.total_cnt, 0) AS subtasks_total,
-                COALESCE(dps.done_cnt, 0) AS subtasks_done
-            FROM daily_plan dp
-            JOIN subjects s ON s.id = dp.subject_id
-            LEFT JOIN topics t ON t.id = dp.topic_id
-            LEFT JOIN textbooks b ON b.id = t.textbook_id
-            LEFT JOIN (
-                SELECT plan_id, COUNT(*) AS total_cnt, SUM(is_done) AS done_cnt
-                FROM daily_plan_subtasks
-                GROUP BY plan_id
-            ) dps ON dps.plan_id = dp.id
-            WHERE dp.plan_date = ?
-            ORDER BY dp.slot_number
-            """,
-            (date_str,),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return list(
+            self._request(
+                "GET",
+                f"/api/schedule/day/{_to_iso_date(target_date)}",
+                params={"include_admin_comment": include_admin_comment},
+            )
+            or []
+        )
 
     def get_daily_plan_by_id(
         self,
         plan_id: int,
         include_admin_comment: bool = False,
     ) -> Optional[dict[str, Any]]:
-        """Возвращает конкретный урок. По умолчанию (include_admin_comment=False) строго без admin_comment."""
-        admin_comment_col = ", t.admin_comment AS admin_comment" if include_admin_comment else ""
-        row = self.conn.execute(
-            f"""
-            SELECT
-                dp.*,
-                s.name AS subject_name,
-                s.short_name AS subject_short,
-                s.color AS subject_color,
-                s.icon AS subject_icon,
-                t.title AS topic_title,
-                t.paragraphs AS topic_paragraphs,
-                t.paragraphs AS pages_ref,
-                t.month_plan AS section,
-                t.status AS topic_status,
-                t.last_score AS topic_last_score,
-                t.admin_grade AS admin_grade
-                {admin_comment_col},
-                b.title AS textbook_title,
-                b.authors AS textbook_authors,
-                COALESCE(dps.total_cnt, 0) AS subtasks_total,
-                COALESCE(dps.done_cnt, 0) AS subtasks_done
-            FROM daily_plan dp
-            JOIN subjects s ON s.id = dp.subject_id
-            LEFT JOIN topics t ON t.id = dp.topic_id
-            LEFT JOIN textbooks b ON b.id = t.textbook_id
-            LEFT JOIN (
-                SELECT plan_id, COUNT(*) AS total_cnt, SUM(is_done) AS done_cnt
-                FROM daily_plan_subtasks
-                GROUP BY plan_id
-            ) dps ON dps.plan_id = dp.id
-            WHERE dp.id = ?
-            """,
-            (int(plan_id),),
-        ).fetchone()
-        return dict(row) if row else None
+        res = self._request(
+            "GET",
+            f"/api/schedule/plan/{int(plan_id)}",
+            params={"include_admin_comment": include_admin_comment},
+        )
+        return dict(res) if res else None
 
     def update_daily_plan_slot(
         self,
@@ -1872,68 +1099,37 @@ class StudyDatabase:
         is_review: int = 0,
         task_text: str = "",
     ) -> int:
-        """Ручное редактирование конкретного слота расписания на дату (возвращает plan_id)."""
-        date_str = plan_date.isoformat()
-        clean_text = sanitize_task_text(task_text)
-        cur = self.conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO daily_plan (plan_date, slot_number, subject_id, topic_id, is_review, task_text)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(plan_date, slot_number)
-            DO UPDATE SET
-                subject_id = excluded.subject_id,
-                topic_id = excluded.topic_id,
-                is_review = excluded.is_review,
-                task_text = excluded.task_text
-            """,
-            (date_str, int(slot_number), subject_id, topic_id, int(is_review), clean_text),
+        data = self._request(
+            "PUT",
+            f"/api/schedule/day/{_to_iso_date(plan_date)}/slot/{int(slot_number)}",
+            json_body={
+                "subject_id": subject_id,
+                "topic_id": topic_id,
+                "is_review": int(is_review),
+                "task_text": task_text,
+            },
         )
-        row = cur.execute(
-            "SELECT id FROM daily_plan WHERE plan_date = ? AND slot_number = ?",
-            (date_str, int(slot_number)),
-        ).fetchone()
-        self.conn.commit()
-        return int(row["id"])
+        return int(data["plan_id"])
 
     def clear_future_uncompleted_plans(self, from_date: Optional[date] = None) -> None:
-        """Очищает незавершённые планы начиная с даты (например, после изменения недельной матрицы)."""
-        start = from_date or self.get_today()
-        self.conn.execute(
-            "DELETE FROM daily_plan WHERE plan_date >= ? AND completed = 0",
-            (start.isoformat(),),
-        )
-        self.conn.commit()
+        params = {"from_date": _to_iso_date(from_date)} if from_date is not None else None
+        self._request("DELETE", "/api/schedule/future", params=params)
 
     def get_week_schedule(
         self,
         any_date_in_week: date,
         include_admin_comment: bool = False,
     ) -> dict[date, list[dict[str, Any]]]:
-        """
-        Возвращает расписание учебной недели.
-        Обычно это Пн–Пт (5 дней). Если в эту неделю попадает перенесённая рабочая суббота
-        (например, 20.02.2027 по календарю РФ), суббота также включается в словарь.
-        """
-        monday = any_date_in_week - timedelta(days=any_date_in_week.weekday())
+        raw = self._request(
+            "GET",
+            f"/api/schedule/week/{_to_iso_date(any_date_in_week)}",
+            params={"include_admin_comment": include_admin_comment},
+        )
         result: dict[date, list[dict[str, Any]]] = {}
-        for i in range(5):
-            d = monday + timedelta(days=i)
-            result[d] = self.ensure_daily_schedule(d, include_admin_comment=include_admin_comment)
-
-        # Проверяем субботу и воскресенье на предмет перенесённого рабочего дня по календарю РФ
-        for extra_offset in (5, 6):
-            extra_day = monday + timedelta(days=extra_offset)
-            if is_study_day(extra_day):
-                result[extra_day] = self.ensure_daily_schedule(
-                    extra_day, include_admin_comment=include_admin_comment
-                )
-
+        for iso_day, lessons in (raw or {}).items():
+            result[date.fromisoformat(str(iso_day))] = list(lessons)
         return result
 
-    # ------------------------------------------------------------------
-    # Оценка и завершение темы (ядро механики повторения и XP)
-    # ------------------------------------------------------------------
     def record_topic_score(
         self,
         topic_id: str,
@@ -1941,90 +1137,18 @@ class StudyDatabase:
         notes: str = "",
         plan_id: Optional[int] = None,
     ) -> dict[str, Any]:
-        """
-        Сохраняет обязательную оценку ученика (1–5), обновляет статус темы (review / completed),
-        отмечает слот дневного плана, пишет историю и начисляет XP/уровень/стрик.
-        Если у темы выставлена оценка администратора 1 или 2, тема остаётся в статусе 'review'
-        независимо от оценки ученика.
-        """
-        score = max(1, min(5, int(score)))
-        topic = self.get_topic_by_id(topic_id, include_admin_comment=False)
-        if not topic:
-            raise ValueError(f"Тема {topic_id} не найдена")
-
-        admin_grade = topic.get("admin_grade")
-        new_status = self._resolve_topic_status(score, admin_grade)
-        now_str = self.get_now().strftime("%Y-%m-%d %H:%M")
-
-        prev_score = topic.get("last_score")
-        xp_earned = score_to_xp(score)
-        if prev_score is not None:
-            if score > int(prev_score):
-                xp_earned = max(20, score_to_xp(score) - score_to_xp(int(prev_score)) + 15)
-            else:
-                xp_earned = 15
-
-        cur = self.conn.cursor()
-        cur.execute(
-            """
-            UPDATE topics
-            SET status = ?, last_score = ?, attempts = attempts + 1, completed_at = ?
-            WHERE id = ?
-            """,
-            (new_status, score, now_str, topic_id),
-        )
-        cur.execute(
-            """
-            INSERT INTO completed_history (topic_id, subject_id, score, xp_earned, completed_at, notes)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (topic_id, topic["subject_id"], score, xp_earned, now_str, notes.strip()),
-        )
-
-        # Отмечаем выполненным ТОЛЬКО конкретный урок (plan_id) или ближайший открытый слот
-        rated_date_str = self.get_today().isoformat()
-        if plan_id is not None:
-            cur.execute(
-                "UPDATE daily_plan SET completed = 1, score = ? WHERE id = ?",
-                (score, int(plan_id)),
+        return dict(
+            self._request(
+                "POST",
+                f"/api/topics/{quote(str(topic_id), safe='')}/score",
+                json_body={
+                    "score": int(score),
+                    "notes": notes,
+                    "plan_id": int(plan_id) if plan_id is not None else None,
+                },
             )
-            p_row = cur.execute("SELECT plan_date FROM daily_plan WHERE id = ?", (int(plan_id),)).fetchone()
-            if p_row:
-                rated_date_str = p_row["plan_date"]
-        else:
-            open_slot = cur.execute(
-                """
-                SELECT id, plan_date FROM daily_plan
-                WHERE topic_id = ? AND completed = 0
-                ORDER BY plan_date ASC, slot_number ASC
-                LIMIT 1
-                """,
-                (topic_id,),
-            ).fetchone()
-            if open_slot:
-                cur.execute(
-                    "UPDATE daily_plan SET completed = 1, score = ? WHERE id = ?",
-                    (score, int(open_slot["id"])),
-                )
-                rated_date_str = open_slot["plan_date"]
-
-        if new_status == "review":
-            self._ensure_topic_in_review_schedule(topic_id, topic["subject_id"], rated_date_str)
-
-        self.conn.commit()
-        profile = self._recalculate_streak_and_xp(bonus_xp=xp_earned)
-        newly_unlocked = self.evaluate_achievements()
-        if newly_unlocked:
-            profile = self.get_profile()
-        return {
-            "topic_id": topic_id,
-            "score": score,
-            "admin_grade": admin_grade,
-            "status": new_status,
-            "xp_delta": xp_earned,
-            "profile": profile,
-            "newly_unlocked": newly_unlocked,
-        }
+            or {}
+        )
 
     def set_topic_admin_review(
         self,
@@ -2032,393 +1156,78 @@ class StudyDatabase:
         admin_grade: Optional[int],
         admin_comment: str = "",
     ) -> dict[str, Any]:
-        """
-        Сохраняет оценку администратора (1–5 или None) и комментарий администратора (до 300 симв.).
-        При оценке администратора 1 или 2 тема автоматически переводится в статус 'review'
-        и попадает в список на повторение независимо от оценки ученика.
-        """
-        topic = self.get_topic_by_id(topic_id, include_admin_comment=True)
-        if not topic:
-            raise ValueError(f"Тема {topic_id} не найдена")
-
-        clean_grade = sanitize_admin_grade(admin_grade)
-        clean_comment = sanitize_admin_comment(admin_comment)
-        new_status = self._resolve_topic_status(topic.get("last_score"), clean_grade)
-
-        cur = self.conn.cursor()
-        cur.execute(
-            """
-            UPDATE topics
-            SET admin_grade = ?, admin_comment = ?, status = ?
-            WHERE id = ?
-            """,
-            (clean_grade, clean_comment, new_status, topic_id),
+        return dict(
+            self._request(
+                "PUT",
+                f"/api/topics/{quote(str(topic_id), safe='')}/admin-review",
+                json_body={
+                    "admin_grade": sanitize_admin_grade(admin_grade),
+                    "admin_comment": admin_comment,
+                },
+            )
+            or {}
         )
-        if new_status == "review":
-            self._ensure_topic_in_review_schedule(topic_id, topic["subject_id"], self.get_today().isoformat())
 
-        self.conn.commit()
-        return {
-            "topic_id": topic_id,
-            "admin_grade": clean_grade,
-            "admin_comment": clean_comment,
-            "status": new_status,
-        }
-
-    # ------------------------------------------------------------------
-    # Аналитика и сводки прогресса
-    # ------------------------------------------------------------------
     def get_overall_stats(self, min_pass_score: int = 3) -> dict[str, Any]:
-        cur = self.conn.cursor()
-        total = cur.execute("SELECT COUNT(*) FROM topics").fetchone()[0]
-        passed = cur.execute(
-            "SELECT COUNT(*) FROM topics WHERE last_score IS NOT NULL AND last_score >= ?",
-            (int(min_pass_score),),
-        ).fetchone()[0]
-        review = cur.execute(
-            """
-            SELECT COUNT(*) FROM topics
-            WHERE status = 'review'
-               OR (last_score IS NOT NULL AND last_score < ?)
-               OR (admin_grade IS NOT NULL AND admin_grade IN (1, 2))
-            """,
-            (self.get_review_threshold(),),
-        ).fetchone()[0]
-        avg_row = cur.execute(
-            "SELECT AVG(last_score) FROM topics WHERE last_score IS NOT NULL"
-        ).fetchone()[0]
-        avg_score = round(float(avg_row), 2) if avg_row is not None else 0.0
-        pct = round((passed / total) * 100, 1) if total else 0.0
-        return {
-            "total_topics": total,
-            "passed_topics": passed,
-            "review_topics": review,
-            "remaining_topics": max(0, total - passed),
-            "avg_score": avg_score,
-            "progress_pct": pct,
-        }
+        return dict(
+            self._request("GET", "/api/stats/overall", params={"min_pass_score": int(min_pass_score)}) or {}
+        )
 
     def get_subject_stats(self, min_pass_score: int = 3) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            """
-            SELECT
-                s.id,
-                s.name,
-                s.short_name,
-                s.priority,
-                s.lessons_per_week,
-                s.color,
-                s.icon,
-                COUNT(t.id) AS total_topics,
-                SUM(CASE WHEN t.last_score IS NOT NULL AND t.last_score >= ? THEN 1 ELSE 0 END) AS passed_topics,
-                SUM(
-                    CASE
-                        WHEN t.status = 'review'
-                          OR (t.last_score IS NOT NULL AND t.last_score < ?)
-                          OR (t.admin_grade IS NOT NULL AND t.admin_grade IN (1, 2))
-                        THEN 1 ELSE 0
-                    END
-                ) AS review_topics,
-                AVG(CASE WHEN t.last_score IS NOT NULL THEN t.last_score END) AS avg_score
-            FROM subjects s
-            LEFT JOIN topics t ON t.subject_id = s.id
-            GROUP BY s.id
-            ORDER BY s.sort_order, s.name
-            """,
-            (int(min_pass_score), self.get_review_threshold()),
-        ).fetchall()
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            d = dict(r)
-            tot = int(d["total_topics"] or 0)
-            pas = int(d["passed_topics"] or 0)
-            d["progress_pct"] = round((pas / tot) * 100, 1) if tot else 0.0
-            d["avg_score"] = round(float(d["avg_score"]), 2) if d["avg_score"] is not None else 0.0
-            out.append(d)
-        return out
-
-    # ------------------------------------------------------------------
-    # Подзадачи (независимый чек-лист «Задания для выполнения» для каждого урока)
-    # ------------------------------------------------------------------
-    def _sync_subtasks_between_plan_and_topic(self, plan_id: int) -> None:
-        """
-        Отключено: подзадачи каждого урока (daily_plan_subtasks) полностью независимы
-        от других дней и от шаблона темы (topic_subtasks).
-        """
-        return
-
-    @staticmethod
-    def _normalize_subtask_items(items: list[Any]) -> list[tuple[str, Optional[str]]]:
-        """Принимает list[str] или list[dict(title, textbook_id)] и обрезает до MAX_LESSON_SUBTASKS."""
-        out: list[tuple[str, Optional[str]]] = []
-        for it in items:
-            if isinstance(it, dict):
-                txt = str(it.get("title") or it.get("text") or "").strip()
-                tb_id = it.get("textbook_id")
-                tb_id = str(tb_id).strip() if tb_id else None
-            else:
-                txt = str(it or "").strip()
-                tb_id = None
-            if txt:
-                out.append((txt, tb_id))
-            if len(out) >= MAX_LESSON_SUBTASKS:
-                break
-        return out
+        return list(
+            self._request("GET", "/api/stats/subjects", params={"min_pass_score": int(min_pass_score)}) or []
+        )
 
     def get_topic_subtasks(self, topic_id: str) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            """
-            SELECT s.*, tb.title AS textbook_title, tb.authors AS textbook_authors
-            FROM topic_subtasks s
-            LEFT JOIN textbooks tb ON tb.id = s.textbook_id
-            WHERE s.topic_id = ?
-            ORDER BY s.sort_order, s.id
-            """,
-            (topic_id,),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return list(self._request("GET", f"/api/topics/{quote(str(topic_id), safe='')}/subtasks") or [])
 
     def set_topic_subtasks(self, topic_id: str, items: list[Any]) -> None:
-        """
-        Обновляет шаблонный список подзадач темы по умолчанию (до 10 заданий, с привязкой к учебнику).
-        Используется только при создании новых уроков и не затрагивает уже существующие уроки в расписании.
-        """
-        cur = self.conn.cursor()
-        cur.execute("DELETE FROM topic_subtasks WHERE topic_id = ?", (topic_id,))
-        clean_items = self._normalize_subtask_items(items)
-        for idx, (title, tb_id) in enumerate(clean_items):
-            cur.execute(
-                """
-                INSERT INTO topic_subtasks (topic_id, title, textbook_id, sort_order, is_done)
-                VALUES (?, ?, ?, ?, 0)
-                """,
-                (topic_id, title, tb_id, idx),
-            )
-        self.conn.commit()
+        self._request(
+            "PUT",
+            f"/api/topics/{quote(str(topic_id), safe='')}/subtasks",
+            json_body={"items": list(items)},
+        )
 
     def get_weekly_template_subtasks(self, weekday: int, slot_number: int) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            """
-            SELECT s.*, tb.title AS textbook_title, tb.authors AS textbook_authors
-            FROM weekly_template_subtasks s
-            LEFT JOIN textbooks tb ON tb.id = s.textbook_id
-            WHERE s.weekday = ? AND s.slot_number = ?
-            ORDER BY s.sort_order, s.id
-            """,
-            (int(weekday), int(slot_number)),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return list(
+            self._request("GET", f"/api/weekly-template/{int(weekday)}/{int(slot_number)}/subtasks") or []
+        )
 
     def set_weekly_template_subtasks(self, weekday: int, slot_number: int, items: list[Any]) -> None:
-        cur = self.conn.cursor()
-        cur.execute(
-            "DELETE FROM weekly_template_subtasks WHERE weekday = ? AND slot_number = ?",
-            (int(weekday), int(slot_number)),
+        self._request(
+            "PUT",
+            f"/api/weekly-template/{int(weekday)}/{int(slot_number)}/subtasks",
+            json_body={"items": list(items)},
         )
-        clean_items = self._normalize_subtask_items(items)
-        for idx, (title, tb_id) in enumerate(clean_items):
-            cur.execute(
-                """
-                INSERT INTO weekly_template_subtasks (weekday, slot_number, title, textbook_id, sort_order)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (int(weekday), int(slot_number), title, tb_id, idx),
-            )
-        self.conn.commit()
 
     def get_daily_plan_subtasks(self, plan_id: int) -> list[dict[str, Any]]:
-        """
-        Возвращает список подзадач строго конкретного урока (plan_id),
-        включая название привязанного учебника и начисленные монеты.
-        """
-        rows = self.conn.execute(
-            """
-            SELECT s.*, tb.title AS textbook_title, tb.authors AS textbook_authors
-            FROM daily_plan_subtasks s
-            LEFT JOIN textbooks tb ON tb.id = s.textbook_id
-            WHERE s.plan_id = ?
-            ORDER BY s.sort_order, s.id
-            """,
-            (int(plan_id),),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return list(self._request("GET", f"/api/schedule/plan/{int(plan_id)}/subtasks") or [])
 
     def set_daily_plan_subtasks(self, plan_id: int, items: list[Any]) -> None:
-        """Обновляет список подзадач строго конкретного урока (до 10 шт., с сохранением галочек и наград)."""
-        cur = self.conn.cursor()
-        existing = cur.execute(
-            """
-            SELECT title, textbook_id, is_done, completed_at, coins_awarded
-            FROM daily_plan_subtasks
-            WHERE plan_id = ?
-            """,
-            (int(plan_id),),
-        ).fetchall()
-        state_by_key: dict[tuple[str, Optional[str]], tuple[int, str, int]] = {}
-        state_by_title: dict[str, tuple[int, str, int]] = {}
-        for r in existing:
-            t_key = r["title"].strip()
-            tb_key = r["textbook_id"] or None
-            val = (int(r["is_done"] or 0), str(r["completed_at"] or ""), int(r["coins_awarded"] or 0))
-            state_by_key[(t_key, tb_key)] = val
-            state_by_title[t_key] = val
-
-        cur.execute("DELETE FROM daily_plan_subtasks WHERE plan_id = ?", (int(plan_id),))
-        clean_items = self._normalize_subtask_items(items)
-        for idx, (title, tb_id) in enumerate(clean_items):
-            prev_done, prev_at, prev_coins = state_by_key.get(
-                (title, tb_id), state_by_title.get(title, (0, "", 0))
-            )
-            cur.execute(
-                """
-                INSERT INTO daily_plan_subtasks
-                    (plan_id, title, textbook_id, sort_order, is_done, completed_at, coins_awarded)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (int(plan_id), title, tb_id, idx, prev_done, prev_at, prev_coins),
-            )
-        self.conn.commit()
+        self._request(
+            "PUT",
+            f"/api/schedule/plan/{int(plan_id)}/subtasks",
+            json_body={"items": list(items)},
+        )
 
     def get_today_subtask_stats(self) -> dict[str, Any]:
-        """Возвращает число заданий, выполненных сегодня (по дате completed_at), и текущий уровень."""
-        today_str = self.get_today().isoformat()
-        cnt = self.conn.execute(
-            """
-            SELECT COUNT(*) FROM daily_plan_subtasks
-            WHERE is_done = 1 AND substr(completed_at, 1, 10) = ?
-            """,
-            (today_str,),
-        ).fetchone()[0]
-        profile = self.get_profile()
-        level = int(profile.get("level") or 1)
-        next_reward = calculate_subtask_coin_reward(level=level, daily_completed_rank=int(cnt) + 1)
-        return {
-            "done_today": int(cnt),
-            "level": level,
-            "coins": int(profile.get("coins") or 0),
-            "next_reward": next_reward,
-        }
+        return dict(self._request("GET", "/api/subtasks/today-stats") or {})
 
     def toggle_daily_plan_subtask(self, subtask_id: int, is_done: bool) -> dict[str, Any]:
-        """
-        Переключает галочку подзадачи только для этого урока.
-        При первом выполнении начисляет внутреннюю валюту по прогрессивной шкале
-        (уровень × число выполненных за день заданий) и проверяет достижения.
-        """
-        cur = self.conn.cursor()
-        row = cur.execute(
-            """
-            SELECT s.id, s.plan_id, s.title, s.is_done, s.completed_at, s.coins_awarded,
-                   dp.subject_id, subj.name AS subject_name
-            FROM daily_plan_subtasks s
-            JOIN daily_plan dp ON dp.id = s.plan_id
-            LEFT JOIN subjects subj ON subj.id = dp.subject_id
-            WHERE s.id = ?
-            """,
-            (int(subtask_id),),
-        ).fetchone()
-        if not row:
-            return {"done": 0, "total": 0, "coins_awarded": 0, "newly_unlocked": []}
-
-        plan_id = int(row["plan_id"])
-        already_awarded = int(row["coins_awarded"] or 0)
-        coins_gained = 0
-        reward_info: Optional[dict[str, Any]] = None
-
-        if is_done:
-            now_str = self.get_now().strftime("%Y-%m-%d %H:%M:%S")
-            today_str = now_str[:10]
-            if already_awarded <= 0:
-                done_today_before = cur.execute(
-                    """
-                    SELECT COUNT(*) FROM daily_plan_subtasks
-                    WHERE id != ? AND coins_awarded > 0 AND substr(completed_at, 1, 10) = ?
-                    """,
-                    (int(subtask_id), today_str),
-                ).fetchone()[0]
-                profile = self.get_profile()
-                level = int(profile.get("level") or 1)
-                reward_info = calculate_subtask_coin_reward(
-                    level=level,
-                    daily_completed_rank=int(done_today_before) + 1,
-                )
-                coins_gained = int(reward_info["coins"])
-                cur.execute(
-                    """
-                    UPDATE daily_plan_subtasks
-                    SET is_done = 1, completed_at = ?, coins_awarded = ?
-                    WHERE id = ?
-                    """,
-                    (now_str, coins_gained, int(subtask_id)),
-                )
-                cur.execute(
-                    """
-                    UPDATE user_profile
-                    SET coins = coins + ?, total_coins_earned = total_coins_earned + ?
-                    WHERE id = 1
-                    """,
-                    (coins_gained, coins_gained),
-                )
-                subj_label = row["subject_name"] or "Урок"
-                desc = (
-                    f"{subj_label}: «{row['title'][:45]}» "
-                    f"(ур. {reward_info['level']}, комбо #{reward_info['daily_rank']} ×{reward_info['daily_mult']})"
-                )
-                cur.execute(
-                    """
-                    INSERT INTO coin_transactions (created_at, amount, source, description)
-                    VALUES (?, ?, 'subtask', ?)
-                    """,
-                    (now_str, coins_gained, desc),
-                )
-            else:
-                comp_at = row["completed_at"] or now_str
-                cur.execute(
-                    "UPDATE daily_plan_subtasks SET is_done = 1, completed_at = ? WHERE id = ?",
-                    (comp_at, int(subtask_id)),
-                )
-        else:
-            cur.execute(
-                "UPDATE daily_plan_subtasks SET is_done = 0 WHERE id = ?",
-                (int(subtask_id),),
+        return dict(
+            self._request(
+                "PATCH",
+                f"/api/subtasks/{int(subtask_id)}",
+                json_body={"is_done": bool(is_done)},
             )
-
-        self.conn.commit()
-
-        newly_unlocked: list[dict[str, Any]] = []
-        if is_done:
-            newly_unlocked = self.evaluate_achievements()
-
-        counts = cur.execute(
-            "SELECT COUNT(*) AS tot, COALESCE(SUM(is_done), 0) AS dn FROM daily_plan_subtasks WHERE plan_id = ?",
-            (plan_id,),
-        ).fetchone()
-        balance = self.get_coin_balance()
-        return {
-            "done": int(counts["dn"]),
-            "total": int(counts["tot"]),
-            "coins_awarded": coins_gained,
-            "reward_info": reward_info,
-            "balance": balance,
-            "newly_unlocked": newly_unlocked,
-        }
+            or {}
+        )
 
     def can_rate_plan(self, plan_id: Optional[int]) -> tuple[bool, int, int]:
-        """
-        Проверяет, разрешено ли оценивать тему для конкретного урока (plan_id).
-        Возвращает (allowed, done_count, total_count).
-        Если заданий у урока нет (total == 0) — оценка разрешена сразу.
-        Если задания есть (total > 0) — требуется минимум 1 выполненное задание (done >= 1).
-        """
         if plan_id is None:
             return True, 0, 0
-        counts = self.conn.execute(
-            "SELECT COUNT(*) AS tot, COALESCE(SUM(is_done), 0) AS dn FROM daily_plan_subtasks WHERE plan_id = ?",
-            (int(plan_id),),
-        ).fetchone()
-        tot = int(counts["tot"] or 0)
-        dn = int(counts["dn"] or 0)
-        return (tot == 0 or dn >= 1), dn, tot
+        data = self._request("GET", f"/api/schedule/plan/{int(plan_id)}/can-rate")
+        return bool(data["allowed"]), int(data["done"]), int(data["total"])
 
     def get_subtasks(self, plan_id: int) -> list[dict[str, Any]]:
         """Псевдоним для LessonTasksDialog: возвращает id, title/text, textbook_id, textbook_title, is_done/completed."""
@@ -2434,278 +1243,63 @@ class StudyDatabase:
     def update_subtask(self, subtask_id: int, completed: bool) -> dict[str, Any]:
         """Псевдоним для LessonTasksDialog: переключает состояние подзадачи и возвращает статистику и награды."""
         return self.toggle_daily_plan_subtask(subtask_id, completed)
-
     # ------------------------------------------------------------------
     # Геймификация: внутренняя валюта, магазин купонов, достижения Ксено, фон
     # ------------------------------------------------------------------
+
     def get_coin_balance(self) -> int:
-        row = self.conn.execute("SELECT coins FROM user_profile WHERE id = 1").fetchone()
-        return int(row["coins"] or 0) if row else 0
+        data = self._request("GET", "/api/coins/balance")
+        return int(data.get("balance", 0))
 
     def get_coin_transactions(self, limit: int = 80) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            "SELECT * FROM coin_transactions ORDER BY id DESC LIMIT ?",
-            (int(limit),),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return list(self._request("GET", "/api/coins/transactions", params={"limit": int(limit)}) or [])
 
     def get_shop_catalog(self, category: Optional[str] = None) -> list[dict[str, Any]]:
-        if category:
-            return [dict(it) for it in SHOP_CATALOG if it["category"] == category]
-        return [dict(it) for it in SHOP_CATALOG]
+        return list(self._request("GET", "/api/shop/catalog", params={"category": category}) or [])
 
     def buy_shop_item(self, item_id: str) -> dict[str, Any]:
-        """Покупает купон WB или Genshin за внутренние монеты, генерирует локальный код сертификата."""
-        item = next((it for it in SHOP_CATALOG if it["id"] == item_id), None)
-        if not item:
-            return {"ok": False, "error": "Товар не найден в каталоге."}
-
-        price = int(item["price"])
-        balance = self.get_coin_balance()
-        if balance < price:
-            return {
-                "ok": False,
-                "error": f"Недостаточно монет: нужно {price}, сейчас на счёте {balance}.",
-            }
-
-        prefix = "WB" if item["category"] == "wb" else "GI"
-        code = f"{prefix}-{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}"
-        now_str = self.get_now().strftime("%Y-%m-%d %H:%M")
-
-        cur = self.conn.cursor()
-        cur.execute("UPDATE user_profile SET coins = coins - ? WHERE id = 1", (price,))
-        cur.execute(
-            """
-            INSERT INTO shop_purchases (item_id, category, title, value_label, price, coupon_code, purchased_at, status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'active')
-            """,
-            (item["id"], item["category"], item["title"], item["value_label"], price, code, now_str),
-        )
-        purchase_id = int(cur.lastrowid)
-        cur.execute(
-            """
-            INSERT INTO coin_transactions (created_at, amount, source, description)
-            VALUES (?, ?, 'shop', ?)
-            """,
-            (now_str, -price, f"Покупка: {item['title']} (код {code})"),
-        )
-        self.conn.commit()
-        return {
-            "ok": True,
-            "purchase_id": purchase_id,
-            "coupon_code": code,
-            "item": dict(item),
-            "new_balance": self.get_coin_balance(),
-        }
+        return dict(self._request("POST", "/api/shop/buy", json_body={"item_id": item_id}) or {})
 
     def get_shop_purchases(self) -> list[dict[str, Any]]:
-        rows = self.conn.execute(
-            "SELECT * FROM shop_purchases ORDER BY id DESC"
-        ).fetchall()
-        return [dict(r) for r in rows]
+        return list(self._request("GET", "/api/shop/purchases") or [])
 
     def set_purchase_status(self, purchase_id: int, status: str) -> None:
-        st = "used" if status == "used" else "active"
-        self.conn.execute(
-            "UPDATE shop_purchases SET status = ? WHERE id = ?",
-            (st, int(purchase_id)),
-        )
-        self.conn.commit()
-
-    def _compute_achievement_metrics(self) -> dict[str, int]:
-        """Собирает все метрики прогресса для проверки достижений доктора Ксено."""
-        cur = self.conn.cursor()
-        profile = self.get_profile()
-
-        total_subtasks_done = int(
-            cur.execute("SELECT COUNT(*) FROM daily_plan_subtasks WHERE is_done = 1").fetchone()[0] or 0
-        )
-
-        # Максимум выполненных заданий за один день
-        max_day_row = cur.execute(
-            """
-            SELECT MAX(cnt) FROM (
-                SELECT COALESCE(NULLIF(substr(s.completed_at, 1, 10), ''), dp.plan_date) AS d,
-                       COUNT(*) AS cnt
-                FROM daily_plan_subtasks s
-                JOIN daily_plan dp ON dp.id = s.plan_id
-                WHERE s.is_done = 1
-                GROUP BY d
-            )
-            """
-        ).fetchone()
-        max_subtasks_in_day = int(max_day_row[0] or 0) if max_day_row else 0
-
-        best_streak = max(int(profile.get("best_streak") or 0), int(profile.get("streak_days") or 0))
-
-        total_topics = int(cur.execute("SELECT COUNT(*) FROM topics").fetchone()[0] or 109)
-        passed_topics = int(
-            cur.execute("SELECT COUNT(*) FROM topics WHERE last_score IS NOT NULL AND last_score >= 3").fetchone()[0]
-            or 0
-        )
-
-        # История оценок для серий «5» подряд, общего числа «5», реваншей и предметов
-        hist_rows = cur.execute(
-            "SELECT topic_id, subject_id, score FROM completed_history ORDER BY id ASC"
-        ).fetchall()
-        total_fives = 0
-        cur_five_streak = 0
-        max_five_streak = 0
-        had_low_by_topic: set[str] = set()
-        comeback_topics: set[str] = set()
-        lessons_by_subject: dict[str, int] = {}
-
-        for hr in hist_rows:
-            sc = int(hr["score"] or 0)
-            tid = str(hr["topic_id"])
-            sid = str(hr["subject_id"])
-            lessons_by_subject[sid] = lessons_by_subject.get(sid, 0) + 1
-            if sc == 5:
-                total_fives += 1
-                cur_five_streak += 1
-                if cur_five_streak > max_five_streak:
-                    max_five_streak = cur_five_streak
-            else:
-                cur_five_streak = 0
-            if sc in (1, 2):
-                had_low_by_topic.add(tid)
-            elif sc >= 4 and tid in had_low_by_topic:
-                comeback_topics.add(tid)
-
-        # Также учитываем пройденные слоты в daily_plan (если их больше, чем записей в history)
-        dp_subj_rows = cur.execute(
-            """
-            SELECT subject_id, COUNT(*) AS cnt
-            FROM daily_plan
-            WHERE completed = 1
-            GROUP BY subject_id
-            """
-        ).fetchall()
-        for dr in dp_subj_rows:
-            sid = str(dr["subject_id"])
-            lessons_by_subject[sid] = max(lessons_by_subject.get(sid, 0), int(dr["cnt"] or 0))
-
-        metrics: dict[str, int] = {
-            "total_subtasks_done": total_subtasks_done,
-            "max_subtasks_in_day": max_subtasks_in_day,
-            "best_streak": best_streak,
-            "passed_topics": passed_topics,
-            "passed_topics_all": passed_topics,
-            "total_topics_count": total_topics,
-            "total_fives": total_fives,
-            "max_five_streak": max_five_streak,
-            "comebacks": len(comeback_topics),
-            "distinct_subjects": sum(1 for v in lessons_by_subject.values() if v >= 1),
-        }
-        for sid, cnt in lessons_by_subject.items():
-            metrics[f"subj_{sid}"] = cnt
-        return metrics
+        self._request("PATCH", f"/api/shop/purchases/{int(purchase_id)}", json_body={"status": status})
 
     def evaluate_achievements(self) -> list[dict[str, Any]]:
-        """
-        Проверяет все достижения доктора Ксено, разблокирует выполненные,
-        начисляет награду монетами и возвращает список новых достижений.
-        """
-        metrics = self._compute_achievement_metrics()
-        cur = self.conn.cursor()
-        unlocked_rows = cur.execute("SELECT code FROM user_achievements").fetchall()
-        already = {r["code"] for r in unlocked_rows}
-        now_str = self.get_now().strftime("%Y-%m-%d %H:%M")
-
-        newly_unlocked: list[dict[str, Any]] = []
-        for ach in ACHIEVEMENTS_CATALOG:
-            code = ach["code"]
-            if code in already:
-                continue
-            metric_key = ach["metric"]
-            target = (
-                metrics.get("total_topics_count", int(ach["target"]))
-                if metric_key == "passed_topics_all"
-                else int(ach["target"])
-            )
-            current_val = int(metrics.get(metric_key, 0))
-            if current_val >= target and target > 0:
-                reward = int(ach["reward_coins"])
-                cur.execute(
-                    """
-                    INSERT OR IGNORE INTO user_achievements (code, unlocked_at, reward_coins)
-                    VALUES (?, ?, ?)
-                    """,
-                    (code, now_str, reward),
-                )
-                if reward > 0:
-                    cur.execute(
-                        """
-                        UPDATE user_profile
-                        SET coins = coins + ?, total_coins_earned = total_coins_earned + ?
-                        WHERE id = 1
-                        """,
-                        (reward, reward),
-                    )
-                    cur.execute(
-                        """
-                        INSERT INTO coin_transactions (created_at, amount, source, description)
-                        VALUES (?, ?, 'achievement', ?)
-                        """,
-                        (now_str, reward, f"Достижение: «{ach['title']}»"),
-                    )
-                item = dict(ach)
-                item["unlocked_at"] = now_str
-                newly_unlocked.append(item)
-
-        if newly_unlocked:
-            self.conn.commit()
-        return newly_unlocked
+        return list(self._request("POST", "/api/achievements/evaluate") or [])
 
     def get_achievements_status(self) -> list[dict[str, Any]]:
-        """Возвращает полный список достижений с текущим прогрессом и статусом разблокировки."""
-        self.evaluate_achievements()
-        metrics = self._compute_achievement_metrics()
-        unlocked_map = {
-            r["code"]: r["unlocked_at"]
-            for r in self.conn.execute("SELECT code, unlocked_at FROM user_achievements").fetchall()
-        }
-        out: list[dict[str, Any]] = []
-        for ach in ACHIEVEMENTS_CATALOG:
-            metric_key = ach["metric"]
-            target = (
-                metrics.get("total_topics_count", int(ach["target"]))
-                if metric_key == "passed_topics_all"
-                else int(ach["target"])
-            )
-            current_val = int(metrics.get(metric_key, 0))
-            unlocked = ach["code"] in unlocked_map
-            pct = 100 if unlocked else min(100, int(round((current_val / max(1, target)) * 100)))
-            item = dict(ach)
-            item["target_effective"] = target
-            item["current"] = min(current_val, target) if unlocked else current_val
-            item["unlocked"] = unlocked
-            item["unlocked_at"] = unlocked_map.get(ach["code"], "")
-            item["progress_pct"] = pct
-            out.append(item)
-        return out
+        return list(self._request("GET", "/api/achievements") or [])
 
     def get_custom_background(self) -> dict[str, Any]:
-        """Возвращает путь к пользовательскому фону и уровень светлой вуали (0..85%)."""
-        bg_path = self.get_setting("custom_bg_path", "").strip()
-        try:
-            overlay = max(0, min(85, int(self.get_setting("custom_bg_overlay", "38") or "38")))
-        except ValueError:
-            overlay = 38
-        if bg_path and not Path(bg_path).exists():
-            bg_path = ""
-        return {"path": bg_path, "overlay": overlay}
+        """Возвращает локальный кэшированный путь к пользовательскому фону и уровень светлой вуали (0..85%)."""
+        data = dict(self._request("GET", "/api/background") or {"path": "", "overlay": 38})
+        raw_path = str(data.get("path") or "").strip()
+        if raw_path:
+            data["path"] = self.ensure_media_cached("backgrounds", raw_path)
+        else:
+            data["path"] = ""
+        data["overlay"] = max(0, min(85, int(data.get("overlay", 38))))
+        return data
 
     def set_custom_background(self, path: Optional[str] = None, overlay: Optional[int] = None) -> None:
+        remote_path: Optional[str] = None
         if path is not None:
-            self.set_setting("custom_bg_path", str(path).strip())
-        if overlay is not None:
-            clamped = max(0, min(85, int(overlay)))
-            self.set_setting("custom_bg_overlay", str(clamped))
+            remote_path = self._prepare_media_ref_for_upload("backgrounds", str(path))
+        self._request(
+            "PUT",
+            "/api/background",
+            json_body={
+                "path": remote_path,
+                "overlay": int(overlay) if overlay is not None else None,
+            },
+        )
 
     # ------------------------------------------------------------------
     # CRUD операции для раздела «Настройки и Администрирование»
     # ------------------------------------------------------------------
+
     def upsert_subject(
         self,
         subject_id: str,
@@ -2717,26 +1311,22 @@ class StudyDatabase:
         icon: str,
         sort_order: int = 50,
     ) -> None:
-        self.conn.execute(
-            """
-            INSERT INTO subjects (id, name, short_name, priority, lessons_per_week, color, icon, sort_order)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                short_name = excluded.short_name,
-                priority = excluded.priority,
-                lessons_per_week = excluded.lessons_per_week,
-                color = excluded.color,
-                icon = excluded.icon,
-                sort_order = excluded.sort_order
-            """,
-            (subject_id.strip(), name.strip(), short_name.strip() or name.strip(), priority, int(lessons_per_week), color, icon, int(sort_order)),
+        self._request(
+            "PUT",
+            f"/api/subjects/{quote(str(subject_id), safe='')}",
+            json_body={
+                "name": name,
+                "short_name": short_name,
+                "priority": priority,
+                "lessons_per_week": int(lessons_per_week),
+                "color": color,
+                "icon": icon,
+                "sort_order": int(sort_order),
+            },
         )
-        self.conn.commit()
 
     def delete_subject(self, subject_id: str) -> None:
-        self.conn.execute("DELETE FROM subjects WHERE id = ?", (subject_id,))
-        self.conn.commit()
+        self._request("DELETE", f"/api/subjects/{quote(str(subject_id), safe='')}")
 
     def upsert_textbook(
         self,
@@ -2748,25 +1338,21 @@ class StudyDatabase:
         year_info: str,
         fpu_status: str,
     ) -> None:
-        self.conn.execute(
-            """
-            INSERT INTO textbooks (id, subject_id, title, authors, publisher, year_info, fpu_status)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                subject_id = excluded.subject_id,
-                title = excluded.title,
-                authors = excluded.authors,
-                publisher = excluded.publisher,
-                year_info = excluded.year_info,
-                fpu_status = excluded.fpu_status
-            """,
-            (book_id.strip(), subject_id, title.strip(), authors.strip(), publisher.strip(), year_info.strip(), fpu_status.strip()),
+        self._request(
+            "PUT",
+            f"/api/textbooks/{quote(str(book_id), safe='')}",
+            json_body={
+                "subject_id": subject_id,
+                "title": title,
+                "authors": authors,
+                "publisher": publisher,
+                "year_info": year_info,
+                "fpu_status": fpu_status,
+            },
         )
-        self.conn.commit()
 
     def delete_textbook(self, book_id: str) -> None:
-        self.conn.execute("DELETE FROM textbooks WHERE id = ?", (book_id,))
-        self.conn.commit()
+        self._request("DELETE", f"/api/textbooks/{quote(str(book_id), safe='')}")
 
     def upsert_topic(
         self,
@@ -2783,143 +1369,39 @@ class StudyDatabase:
         admin_comment: Optional[str] = None,
         update_admin_fields: bool = False,
     ) -> None:
-        tid = topic_id.strip()
-        existing = self.get_topic_by_id(tid, include_admin_comment=True)
-        if existing:
-            new_score = last_score if last_score is not None else existing["last_score"]
-            if update_admin_fields:
-                new_admin_grade = sanitize_admin_grade(admin_grade)
-                new_admin_comment = sanitize_admin_comment(admin_comment)
-            else:
-                new_admin_grade = existing.get("admin_grade")
-                new_admin_comment = existing.get("admin_comment", "")
-
-            requested_status = status if status is not None else existing["status"]
-            if new_admin_grade is not None and 1 <= new_admin_grade <= 2:
-                new_status = "review"
-            elif update_admin_fields and existing.get("admin_grade") in (1, 2) and requested_status == "review":
-                # Если админ исправил свою низкую оценку 1–2 на 3–5 или снял её, пересчитываем статус
-                new_status = self._resolve_topic_status(new_score, new_admin_grade, fallback_status="not_started")
-            else:
-                new_status = requested_status
-
-            self.conn.execute(
-                """
-                UPDATE topics
-                SET subject_id = ?, textbook_id = ?, order_index = ?, title = ?,
-                    paragraphs = ?, month_plan = ?, status = ?, last_score = ?,
-                    admin_grade = ?, admin_comment = ?
-                WHERE id = ?
-                """,
-                (
-                    subject_id,
-                    textbook_id,
-                    int(order_index),
-                    title.strip(),
-                    paragraphs.strip(),
-                    month_plan.strip(),
-                    new_status,
-                    new_score,
-                    new_admin_grade,
-                    new_admin_comment,
-                    tid,
-                ),
-            )
-            if new_status == "review":
-                self._ensure_topic_in_review_schedule(tid, subject_id, self.get_today().isoformat())
-        else:
-            clean_admin_grade = sanitize_admin_grade(admin_grade) if update_admin_fields else None
-            clean_admin_comment = sanitize_admin_comment(admin_comment) if update_admin_fields else ""
-            new_status = status or "not_started"
-            if clean_admin_grade is not None and 1 <= clean_admin_grade <= 2:
-                new_status = "review"
-
-            self.conn.execute(
-                """
-                INSERT INTO topics (
-                    id, subject_id, textbook_id, order_index, title, paragraphs,
-                    month_plan, status, last_score, admin_grade, admin_comment
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    tid,
-                    subject_id,
-                    textbook_id,
-                    int(order_index),
-                    title.strip(),
-                    paragraphs.strip(),
-                    month_plan.strip(),
-                    new_status,
-                    last_score,
-                    clean_admin_grade,
-                    clean_admin_comment,
-                ),
-            )
-            if new_status == "review":
-                self._ensure_topic_in_review_schedule(tid, subject_id, self.get_today().isoformat())
-        self.conn.commit()
+        self._request(
+            "PUT",
+            f"/api/topics/{quote(str(topic_id), safe='')}",
+            json_body={
+                "subject_id": subject_id,
+                "textbook_id": textbook_id,
+                "order_index": int(order_index),
+                "title": title,
+                "paragraphs": paragraphs,
+                "month_plan": month_plan,
+                "status": status,
+                "last_score": int(last_score) if last_score is not None else None,
+                "admin_grade": sanitize_admin_grade(admin_grade),
+                "admin_comment": admin_comment,
+                "update_admin_fields": bool(update_admin_fields),
+            },
+        )
 
     def delete_topic(self, topic_id: str) -> None:
-        self.conn.execute("DELETE FROM topics WHERE id = ?", (topic_id,))
-        self.conn.commit()
+        self._request("DELETE", f"/api/topics/{quote(str(topic_id), safe='')}")
 
     def update_history_entry(self, history_id: int, score: int, notes: str) -> None:
-        score = max(1, min(5, int(score)))
-        row = self.conn.execute("SELECT topic_id FROM completed_history WHERE id = ?", (int(history_id),)).fetchone()
-        if not row:
-            return
-        topic_id = row["topic_id"]
-        self.conn.execute(
-            "UPDATE completed_history SET score = ?, notes = ? WHERE id = ?",
-            (score, notes.strip(), int(history_id)),
+        self._request(
+            "PATCH",
+            f"/api/history/{int(history_id)}",
+            json_body={"score": int(score), "notes": notes},
         )
-        # Синхронизируем статус темы по последней записи истории с учётом оценки администратора
-        t_row = self.conn.execute("SELECT admin_grade, subject_id FROM topics WHERE id = ?", (topic_id,)).fetchone()
-        admin_grade = t_row["admin_grade"] if t_row else None
-        latest = self.conn.execute(
-            "SELECT score, completed_at FROM completed_history WHERE topic_id = ? ORDER BY id DESC LIMIT 1",
-            (topic_id,),
-        ).fetchone()
-        if latest:
-            sc = int(latest["score"])
-            st = self._resolve_topic_status(sc, admin_grade)
-            self.conn.execute(
-                "UPDATE topics SET status = ?, last_score = ?, completed_at = ? WHERE id = ?",
-                (st, sc, latest["completed_at"], topic_id),
-            )
-            if st == "review" and t_row:
-                self._ensure_topic_in_review_schedule(topic_id, t_row["subject_id"], self.get_today().isoformat())
-        self.conn.commit()
 
     def delete_history_entry(self, history_id: int) -> None:
-        row = self.conn.execute("SELECT topic_id FROM completed_history WHERE id = ?", (int(history_id),)).fetchone()
-        self.conn.execute("DELETE FROM completed_history WHERE id = ?", (int(history_id),))
-        if row:
-            topic_id = row["topic_id"]
-            t_row = self.conn.execute("SELECT admin_grade, subject_id FROM topics WHERE id = ?", (topic_id,)).fetchone()
-            admin_grade = t_row["admin_grade"] if t_row else None
-            latest = self.conn.execute(
-                "SELECT score, completed_at FROM completed_history WHERE topic_id = ? ORDER BY id DESC LIMIT 1",
-                (topic_id,),
-            ).fetchone()
-            if latest:
-                sc = int(latest["score"])
-                st = self._resolve_topic_status(sc, admin_grade)
-                self.conn.execute(
-                    "UPDATE topics SET status = ?, last_score = ?, completed_at = ? WHERE id = ?",
-                    (st, sc, latest["completed_at"], topic_id),
-                )
-            else:
-                st = self._resolve_topic_status(None, admin_grade, fallback_status="not_started")
-                self.conn.execute(
-                    "UPDATE topics SET status = ?, last_score = NULL, completed_at = NULL WHERE id = ?",
-                    (st, topic_id),
-                )
-        self.conn.commit()
+        self._request("DELETE", f"/api/history/{int(history_id)}")
 
     def export_table_to_csv(self, table_key: str, filepath: str) -> int:
-        """Экспорт любой административной таблицы в CSV (UTF-8 с BOM для Excel)."""
+        """Экспорт любой административной таблицы в локальный CSV (UTF-8 с BOM для Excel)."""
         if table_key == "subjects":
             rows = self.get_subjects()
             headers = ["id", "name", "short_name", "priority", "lessons_per_week", "color", "icon", "sort_order"]
@@ -2967,3 +1449,4 @@ class StudyDatabase:
             for r in rows:
                 writer.writerow([r.get(h, "") for h in headers])
         return len(rows)
+
