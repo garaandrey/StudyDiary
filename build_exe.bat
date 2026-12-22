@@ -51,7 +51,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo [3/4] Building standalone Windows executable via StudyDiary7.spec ...
+echo [3/4] Building single-file Windows executable (--onefile) via StudyDiary7.spec ...
 "%VENV_PY%" -m PyInstaller --noconfirm --clean StudyDiary7.spec
 if errorlevel 1 (
     echo [ERROR] PyInstaller build failed.
@@ -60,17 +60,17 @@ if errorlevel 1 (
 )
 
 if exist ".env.example" (
-    copy /Y ".env.example" "dist\StudyDiary7\.env.example" >nul
+    copy /Y ".env.example" "dist\.env.example" >nul
 )
 
 echo.
 echo [4/4] Done!
-echo Executable: %~dp0dist\StudyDiary7\StudyDiary7.exe
+echo Executable: %~dp0dist\StudyDiary7.exe
 echo.
 echo IMPORTANT: Create .env next to StudyDiary7.exe (copy from .env.example)
 echo with DIARY_SERVER_URL and DIARY_API_KEY. It is NOT bundled into the .exe.
-echo Cached avatars/backgrounds will be stored in:
-echo   %~dp0dist\StudyDiary7\local_data\
+echo Cached avatars/backgrounds/chat_media will be stored in:
+echo   %~dp0dist\local_data\
 echo.
 popd
 pause

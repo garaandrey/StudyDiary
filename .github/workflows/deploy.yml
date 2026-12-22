@@ -104,11 +104,11 @@ jobs:
           PY
           pip install -r requirements-client.txt
 
-      - name: Build StudyDiary7.exe via PyInstaller
+      - name: Build StudyDiary7.exe via PyInstaller (--onefile)
         shell: bash
         run: |
           pyinstaller --noconfirm --clean StudyDiary7.spec
-          test -f dist/StudyDiary7/StudyDiary7.exe
+          test -f dist/StudyDiary7.exe
 
       - name: Prepare flat release payload (StudyDiary7.exe + version.json)
         shell: bash
@@ -122,7 +122,7 @@ jobs:
           out_dir = Path("release_payload")
           out_dir.mkdir(parents=True, exist_ok=True)
 
-          shutil.copy2("dist/StudyDiary7/StudyDiary7.exe", out_dir / "StudyDiary7.exe")
+          shutil.copy2("dist/StudyDiary7.exe", out_dir / "StudyDiary7.exe")
 
           changelog = Path("release_changelog.txt").read_text(encoding="utf-8").strip()
           payload = {
