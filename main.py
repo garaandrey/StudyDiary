@@ -912,10 +912,39 @@ class MainWindow(QMainWindow):
         self._update_worker.update_available.connect(self._on_update_available)
         self._update_worker.start()
 
+    def _prepare_for_update_exit(self) -> None:
+        """Останавливает таймеры, скрывает иконку в трее и окно перед os._exit(0) при автообновлении."""
+        try:
+            if hasattr(self, "_clock_timer") and self._clock_timer is not None:
+                self._clock_timer.stop()
+        except Exception:
+            pass
+        try:
+            if self._tray is not None:
+                self._tray.hide()
+                self._tray.setVisible(False)
+        except Exception:
+            pass
+        try:
+            self.hide()
+            QApplication.processEvents()
+        except Exception:
+            pass
+        try:
+            self.db.close()
+        except Exception:
+            pass
+
     def _on_update_available(self, remote_version: str, changelog: str) -> None:
         if not getattr(sys, "frozen", False):
             return
-        dlg = UpdateDialog(self.db, remote_version=remote_version, changelog=changelog, parent=self)
+        dlg = UpdateDialog(
+            self.db,
+            remote_version=remote_version,
+            changelog=changelog,
+            on_before_exit=self._prepare_for_update_exit,
+            parent=self,
+        )
         dlg.exec()
 
     def _check_reminders(self) -> None:

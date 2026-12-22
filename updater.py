@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
@@ -89,25 +89,18 @@ def create_windows_update_script(
             f'set "NEW_EXE={new_str}"',
             f'set "APP_DIR={exe_dir_str}"',
             "",
-            "set /a TRIES=0",
-            ":wait_proc",
-            'tasklist /FI "PID eq %TARGET_PID%" 2>nul | find "%TARGET_PID%" >nul',
-            "if not errorlevel 1 (",
-            "    set /a TRIES+=1",
-            "    if %TRIES% LSS 20 (",
-            "        timeout /t 1 /nobreak >nul",
-            "        goto wait_proc",
-            "    )",
-            ")",
-            "timeout /t 2 /nobreak >nul",
+            "ping 127.0.0.1 -n 3 >nul",
+            'taskkill /F /PID %TARGET_PID% >nul 2>&1',
+            "ping 127.0.0.1 -n 2 >nul",
             "",
             "set /a MOVE_TRIES=0",
             ":try_replace",
-            'move /Y "%NEW_EXE%" "%CUR_EXE%" >nul 2>nul',
+            'move /Y "%NEW_EXE%" "%CUR_EXE%" >nul 2>&1',
             "if errorlevel 1 (",
             "    set /a MOVE_TRIES+=1",
-            "    if %MOVE_TRIES% LSS 8 (",
-            "        timeout /t 1 /nobreak >nul",
+            "    if %MOVE_TRIES% LSS 10 (",
+            '        taskkill /F /PID %TARGET_PID% >nul 2>&1',
+            "        ping 127.0.0.1 -n 2 >nul",
             "        goto try_replace",
             "    )",
             ")",
@@ -115,7 +108,7 @@ def create_windows_update_script(
             'if exist "%CUR_EXE%" (',
             '    start "" /D "%APP_DIR%" "%CUR_EXE%"',
             ")",
-            'del /F /Q "%~f0" >nul 2>nul',
+            'del /F /Q "%~f0" >nul 2>&1',
             "",
         ]
     )
@@ -123,8 +116,14 @@ def create_windows_update_script(
     return bat_path
 
 
-def launch_update_script_and_exit(new_exe_path: Path) -> None:
-    """Запускает .bat-скрипт замены .exe в отдельном процессе и завершает текущее приложение."""
+def launch_update_script_and_exit(
+    new_exe_path: Path,
+    on_before_exit: Optional[Callable[[], None]] = None,
+) -> None:
+    """
+    Скрыто запускает .bat-скрипт замены .exe (без чёрного консольного окна),
+    скрывает иконку в трее и гарантированно завершает текущий процесс через os._exit(0).
+    """
     if not getattr(sys, "frozen", False):
         raise RuntimeError("Автозамена .exe доступна только в собранной версии приложения.")
     current_exe = Path(sys.executable).resolve()
@@ -133,21 +132,37 @@ def launch_update_script_and_exit(new_exe_path: Path) -> None:
         new_exe=new_exe_path,
         pid=os.getpid(),
     )
-    creationflags = 0
+
+    popen_kwargs: dict = {
+        "cwd": str(Path(tempfile.gettempdir())),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
     if sys.platform.startswith("win"):
-        creationflags = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-        )
-    subprocess.Popen(
-        ["cmd.exe", "/c", str(bat_path)],
-        cwd=str(Path(tempfile.gettempdir())),
-        creationflags=creationflags,
-        close_fds=True,
-    )
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
+        popen_kwargs["startupinfo"] = si
+
+    subprocess.Popen(["cmd.exe", "/c", str(bat_path)], **popen_kwargs)
+
+    if on_before_exit is not None:
+        try:
+            on_before_exit()
+        except Exception:
+            pass
+
     app = QApplication.instance()
     if app is not None:
-        app.quit()
+        try:
+            app.processEvents()
+        except Exception:
+            pass
+
+    os._exit(0)
 
 
 class UpdateCheckWorker(QThread):
@@ -203,12 +218,14 @@ class UpdateDialog(QDialog):
         db: StudyDatabase,
         remote_version: str,
         changelog: str = "",
+        on_before_exit: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.db = db
         self.remote_version = remote_version
         self.changelog = changelog
+        self._on_before_exit = on_before_exit
         self._dl_worker: Optional[UpdateDownloadWorker] = None
 
         self.setWindowTitle("Доступно обновление дневника")
@@ -322,9 +339,18 @@ class UpdateDialog(QDialog):
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
         self.status_lbl.setText("Обновление загружено! Перезапуск приложения...")
+        QApplication.processEvents()
         try:
-            launch_update_script_and_exit(Path(path_str))
-            self.accept()
+            def _cleanup_before_exit() -> None:
+                if self._on_before_exit is not None:
+                    self._on_before_exit()
+                else:
+                    win = self.parentWidget()
+                    if win is not None and getattr(win, "_tray", None) is not None:
+                        win._tray.hide()
+                self.hide()
+
+            launch_update_script_and_exit(Path(path_str), on_before_exit=_cleanup_before_exit)
         except Exception as exc:
             self._on_failed(str(exc))
 
