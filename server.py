@@ -14,21 +14,26 @@ REST API сервер для «Дневника самообучающегося
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
+import mimetypes
 import os
 import re
 import secrets
+import threading
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
-from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
+
+mimetypes.add_type("image/jpeg", ".jfif")
 
 
 def _load_env_file(env_path: Path) -> None:
@@ -68,8 +73,21 @@ from version import APP_VERSION  # noqa: E402
 logger = logging.getLogger("study_diary.server")
 
 ALLOWED_MEDIA_KINDS = {"avatars", "backgrounds"}
-ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".jfif", ".webp", ".gif", ".bmp"}
+_IMAGE_MEDIA_TYPES: Dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".jfif": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+}
 _SAFE_STEM_RE = re.compile(r"[^0-9A-Za-zА-Яа-яЁё_-]+")
+_CHAT_MEDIA_CLEANUP_LOCK = threading.Lock()
+_DEFAULT_CHAT_MEDIA_MAX_GB = 10.0
+_CHAT_MEDIA_TARGET_RATIO = 0.95
+_DEFAULT_CHAT_MEDIA_CLEANUP_INTERVAL_SEC = 1800
 
 
 # -----------------------------------------------------------------------------
@@ -278,6 +296,137 @@ def _find_update_file(filename: str) -> Optional[Path]:
     return None
 
 
+def _guess_image_media_type(file_path: Path) -> Optional[str]:
+    ext = file_path.suffix.lower()
+    if ext in _IMAGE_MEDIA_TYPES:
+        return _IMAGE_MEDIA_TYPES[ext]
+    guessed, _ = mimetypes.guess_type(str(file_path))
+    return guessed
+
+
+def _chat_media_max_bytes() -> int:
+    raw = os.environ.get("DIARY_CHAT_MEDIA_MAX_GB", "").strip()
+    try:
+        gb = float(raw) if raw else _DEFAULT_CHAT_MEDIA_MAX_GB
+    except ValueError:
+        gb = _DEFAULT_CHAT_MEDIA_MAX_GB
+    if gb <= 0:
+        gb = _DEFAULT_CHAT_MEDIA_MAX_GB
+    return max(1024, int(gb * 1024 * 1024 * 1024))
+
+
+def _chat_media_cleanup_interval_sec() -> int:
+    raw = os.environ.get("DIARY_CHAT_MEDIA_CLEANUP_INTERVAL_SEC", "").strip()
+    try:
+        sec = int(raw) if raw else _DEFAULT_CHAT_MEDIA_CLEANUP_INTERVAL_SEC
+    except ValueError:
+        sec = _DEFAULT_CHAT_MEDIA_CLEANUP_INTERVAL_SEC
+    return max(60, sec)
+
+
+def cleanup_chat_media_if_needed(
+    db: Optional[server_db.StudyDatabase] = None,
+    max_bytes: Optional[int] = None,
+    target_bytes: Optional[int] = None,
+    protected_filenames: Optional[Set[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Проверяет суммарный размер local_data/chat_media и при превышении лимита (по умолчанию 10 ГБ)
+    удаляет самые старые файлы по st_mtime до опускания ниже целевого порога (~95% лимита),
+    одновременно очищая image_filename у соответствующих записей chat_messages в БД.
+    """
+    limit_bytes = int(max_bytes) if max_bytes is not None else _chat_media_max_bytes()
+    if limit_bytes <= 0:
+        return {"checked": False, "cleaned": False, "total_bytes": 0, "deleted_files": [], "db_updated": 0}
+
+    if target_bytes is None:
+        target_limit = max(0, int(limit_bytes * _CHAT_MEDIA_TARGET_RATIO))
+    else:
+        target_limit = max(0, min(limit_bytes, int(target_bytes)))
+    protected = {server_db.extract_media_filename(n) for n in (protected_filenames or set()) if n}
+
+    with _CHAT_MEDIA_CLEANUP_LOCK:
+        target_dir = server_db.get_chat_media_dir()
+        entries: List[tuple[float, str, int, Path]] = []
+        total_size = 0
+        try:
+            for entry in target_dir.iterdir():
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    st = entry.stat()
+                except OSError:
+                    continue
+                total_size += st.st_size
+                entries.append((st.st_mtime, entry.name, st.st_size, entry))
+        except OSError as exc:
+            logger.warning("Не удалось просканировать папку chat_media (%s): %s", target_dir, exc)
+            return {
+                "checked": False,
+                "cleaned": False,
+                "total_bytes": total_size,
+                "deleted_files": [],
+                "db_updated": 0,
+            }
+
+        if total_size <= limit_bytes:
+            return {
+                "checked": True,
+                "cleaned": False,
+                "total_bytes": total_size,
+                "deleted_files": [],
+                "db_updated": 0,
+            }
+
+        # Самые старые по времени изменения — в начале списка
+        entries.sort(key=lambda item: (item[0], item[1]))
+        deleted_files: List[str] = []
+        freed_bytes = 0
+
+        for _mtime, fname, fsize, fpath in entries:
+            if total_size <= target_limit:
+                break
+            if fname in protected:
+                continue
+            try:
+                fpath.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Не удалось удалить старый файл чата %s: %s", fpath, exc)
+                continue
+            total_size = max(0, total_size - fsize)
+            freed_bytes += fsize
+            deleted_files.append(fname)
+
+        db_updated = 0
+        if deleted_files and db is not None:
+            try:
+                db_updated = db.clear_chat_image_filenames(deleted_files)
+            except Exception:
+                logger.exception("Ошибка очистки image_filename в БД после ротации chat_media.")
+
+        if deleted_files:
+            logger.info(
+                "Ротация chat_media: удалено файлов=%d, освобождено=%.2f МБ, осталось=%.2f МБ (лимит=%.2f ГБ), "
+                "обновлено записей БД=%d",
+                len(deleted_files),
+                freed_bytes / (1024 * 1024),
+                total_size / (1024 * 1024),
+                limit_bytes / (1024 * 1024 * 1024),
+                db_updated,
+            )
+
+        return {
+            "checked": True,
+            "cleaned": bool(deleted_files),
+            "total_bytes": total_size,
+            "freed_bytes": freed_bytes,
+            "deleted_files": deleted_files,
+            "db_updated": db_updated,
+        }
+
+
 async def _save_uploaded_image(target_dir: Path, file: UploadFile, default_name: str = "image.png") -> Dict[str, Any]:
     max_bytes = _max_upload_bytes()
     chunks: List[bytes] = []
@@ -321,6 +470,11 @@ async def _save_uploaded_image(target_dir: Path, file: UploadFile, default_name:
                     tmp_path.unlink()
                 except OSError:
                     pass
+    else:
+        try:
+            os.utime(dest_path, None)
+        except OSError:
+            pass
 
     return {
         "ok": True,
@@ -381,10 +535,28 @@ def create_app(
         )
         if not expected:
             logger.warning("DIARY_API_KEY не задан! Все запросы к /api/* будут отклонены с кодом 503.")
-        get_db()
+        db_instance = get_db()
+
+        async def _chat_media_cleanup_loop() -> None:
+            interval = _chat_media_cleanup_interval_sec()
+            while True:
+                try:
+                    await asyncio.to_thread(cleanup_chat_media_if_needed, db_instance)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Ошибка фоновой проверки размера папки chat_media.")
+                await asyncio.sleep(interval)
+
+        cleanup_task = asyncio.create_task(_chat_media_cleanup_loop())
         try:
             yield
         finally:
+            cleanup_task.cancel()
+            try:
+                await cleanup_task
+            except asyncio.CancelledError:
+                pass
             if state["db"] is not None:
                 state["db"].close()
                 state["db"] = None
@@ -595,6 +767,7 @@ def create_app(
         return FileResponse(
             path=str(file_path),
             filename=safe_name,
+            media_type=_guess_image_media_type(file_path),
             headers={"Cache-Control": "public, max-age=86400"},
         )
     # ------------------------------------------------------------------
@@ -1044,9 +1217,19 @@ def create_app(
         )
 
     @router.post("/chat/upload")
-    async def upload_chat_media(file: UploadFile = File(...)) -> Dict[str, Any]:
+    async def upload_chat_media(
+        background_tasks: BackgroundTasks,
+        file: UploadFile = File(...),
+        db: server_db.StudyDatabase = Depends(get_db),
+    ) -> Dict[str, Any]:
         target_dir = server_db.get_chat_media_dir()
-        return await _save_uploaded_image(target_dir, file, default_name="screenshot.png")
+        result = await _save_uploaded_image(target_dir, file, default_name="screenshot.png")
+        background_tasks.add_task(
+            cleanup_chat_media_if_needed,
+            db=db,
+            protected_filenames={str(result["filename"])},
+        )
+        return result
 
     @router.get("/chat/media/{filename}")
     def download_chat_media(filename: str) -> FileResponse:
@@ -1066,6 +1249,7 @@ def create_app(
         return FileResponse(
             path=str(file_path),
             filename=safe_name,
+            media_type=_guess_image_media_type(file_path),
             headers={"Cache-Control": "public, max-age=86400"},
         )
 

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QBuffer, QIODevice, QMimeData, Qt, QTimer, Signal
-from PySide6.QtGui import QImage, QKeyEvent, QPixmap
+from PySide6.QtGui import QImage, QImageReader, QKeyEvent, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -27,6 +27,40 @@ from PySide6.QtWidgets import (
 )
 
 from database import StudyDatabase
+
+ALLOWED_CHAT_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".jfif", ".webp", ".gif", ".bmp"}
+CHAT_IMAGE_FILE_FILTER = "Изображения (*.png *.jpg *.jpeg *.jfif *.JFIF *.webp *.gif *.bmp)"
+
+
+def _load_qimage_safe(image_path: str) -> QImage:
+    """Надёжно загружает изображение (включая .jfif / .JFIF) с определением формата по содержимому."""
+    if not image_path:
+        return QImage()
+    reader = QImageReader(image_path)
+    reader.setAutoTransform(True)
+    reader.setDecideFormatFromContent(True)
+    img = reader.read()
+    if not img.isNull():
+        return img
+    img = QImage(image_path)
+    if not img.isNull():
+        return img
+    try:
+        raw = Path(image_path).read_bytes()
+        img = QImage.fromData(raw)
+        if not img.isNull():
+            return img
+    except OSError:
+        pass
+    return QImage()
+
+
+def _load_pixmap_safe(image_path: str) -> QPixmap:
+    """Надёжно загружает QPixmap для любых поддерживаемых форматов (включая .jfif / .JFIF)."""
+    img = _load_qimage_safe(image_path)
+    if not img.isNull():
+        return QPixmap.fromImage(img)
+    return QPixmap(image_path)
 
 
 def _qimage_to_png_bytes(image: QImage) -> bytes:
@@ -53,7 +87,7 @@ class ImageViewerDialog(QDialog):
         self.setWindowTitle(title)
         self.setModal(True)
 
-        pix = QPixmap(image_path)
+        pix = _load_pixmap_safe(image_path)
         screen = QApplication.primaryScreen()
         if screen is not None:
             avail = screen.availableGeometry()
@@ -139,9 +173,7 @@ class ChatInputEdit(QPlainTextEdit):
             return True
         if source.hasUrls():
             for url in source.urls():
-                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in {
-                    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"
-                }:
+                if url.isLocalFile() and Path(url.toLocalFile()).suffix.lower() in ALLOWED_CHAT_IMAGE_EXTENSIONS:
                     return True
         return super().canInsertFromMimeData(source)
 
@@ -158,8 +190,8 @@ class ChatInputEdit(QPlainTextEdit):
             for url in source.urls():
                 if url.isLocalFile():
                     local_p = Path(url.toLocalFile())
-                    if local_p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}:
-                        qimg = QImage(str(local_p))
+                    if local_p.suffix.lower() in ALLOWED_CHAT_IMAGE_EXTENSIONS:
+                        qimg = _load_qimage_safe(str(local_p))
                         if not qimg.isNull():
                             self.image_pasted.emit(qimg)
                             return
@@ -288,7 +320,7 @@ class FamilyChatPanel(QFrame):
         self._on_new_remote_message = on_new_remote_message
 
         self._messages: list[dict[str, Any]] = []
-        self._last_rendered_signature: tuple[int, int] = (-1, -1)
+        self._last_rendered_signature: tuple[int, int, int] = (-1, -1, -1)
         self._last_seen_other_id: Optional[int] = None
         self._initialized_poll = False
 
@@ -502,7 +534,7 @@ class FamilyChatPanel(QFrame):
         if changed:
             self._initialized_poll = False
             self._last_seen_other_id = None
-            self._last_rendered_signature = (-1, -1)
+            self._last_rendered_signature = (-1, -1, -1)
             if self.isVisible():
                 self.refresh_messages(mark_read=True)
 
@@ -565,11 +597,19 @@ class FamilyChatPanel(QFrame):
             self,
             "Выберите изображение для отправки",
             "",
-            "Изображения (*.png *.jpg *.jpeg *.webp *.gif *.bmp)",
+            CHAT_IMAGE_FILE_FILTER,
         )
         if not filepath:
             return
-        pix = QPixmap(filepath)
+        ext = Path(filepath).suffix.lower()
+        if ext not in ALLOWED_CHAT_IMAGE_EXTENSIONS:
+            QMessageBox.warning(
+                self,
+                "Неподдерживаемый формат",
+                f"Формат файла «{ext or '(без расширения)'}» не поддерживается.",
+            )
+            return
+        pix = _load_pixmap_safe(filepath)
         if pix.isNull():
             QMessageBox.warning(self, "Неверный файл", "Не удалось открыть выбранное изображение.")
             return
@@ -710,7 +750,8 @@ class FamilyChatPanel(QFrame):
 
     def _render_messages(self, messages: list[dict[str, Any]], force: bool = False) -> None:
         latest_id = int(messages[-1]["id"]) if messages else 0
-        sig = (len(messages), latest_id)
+        images_count = sum(1 for m in messages if str(m.get("image_filename") or "").strip())
+        sig = (len(messages), latest_id, images_count)
         if not force and sig == self._last_rendered_signature:
             return
         self._last_rendered_signature = sig
@@ -787,15 +828,17 @@ class FamilyChatPanel(QFrame):
         meta_row.addWidget(time_lbl)
         b_lay.addLayout(meta_row)
 
+        img_filename = str(msg.get("image_filename") or "").strip()
         img_local = str(msg.get("image_local_path") or "").strip()
-        if not img_local and msg.get("image_filename"):
+        if not img_local and img_filename:
             try:
-                img_local = self.db.ensure_chat_media_cached(str(msg["image_filename"]))
+                img_local = self.db.ensure_chat_media_cached(img_filename)
             except Exception:
                 img_local = ""
 
+        image_rendered = False
         if img_local and Path(img_local).is_file():
-            pix = QPixmap(img_local)
+            pix = _load_pixmap_safe(img_local)
             if not pix.isNull():
                 thumb = pix.scaled(
                     260,
@@ -810,8 +853,19 @@ class FamilyChatPanel(QFrame):
                 )
                 img_lbl.clicked.connect(self._open_full_image)
                 b_lay.addWidget(img_lbl)
+                image_rendered = True
 
         text_val = str(msg.get("text") or "").strip()
+        if not image_rendered and (img_filename or not text_val):
+            expired_lbl = QLabel("🖼 Изображение удалено из архива")
+            expired_lbl.setWordWrap(True)
+            expired_lbl.setStyleSheet(
+                "color: #64748B; font-size: 11.5px; font-style: italic; "
+                "background: rgba(148, 163, 184, 0.14); border: 1px dashed #CBD5E1; "
+                "border-radius: 8px; padding: 6px 8px;"
+            )
+            b_lay.addWidget(expired_lbl)
+
         if text_val:
             txt_lbl = QLabel(text_val)
             txt_lbl.setWordWrap(True)

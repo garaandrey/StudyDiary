@@ -680,6 +680,7 @@ class StudyDatabase:
         self.session.mount("https://", adapter)
         if self.api_key:
             self.session.headers.update({"X-API-Key": self.api_key})
+        self._missing_chat_media: set[str] = set()
 
     def close(self) -> None:
         try:
@@ -1475,6 +1476,7 @@ class StudyDatabase:
                 files={"file": (src.name, fh, "application/octet-stream")},
             )
         filename = str(data["filename"])
+        self._missing_chat_media.discard(filename)
         cache_dir = self._get_media_cache_dir("chat_media")
         cache_path = cache_dir / filename
         try:
@@ -1494,6 +1496,7 @@ class StudyDatabase:
             files={"file": (filename, raw_bytes, "application/octet-stream")},
         )
         remote_name = str(data["filename"])
+        self._missing_chat_media.discard(remote_name)
         cache_dir = self._get_media_cache_dir("chat_media")
         cache_path = cache_dir / remote_name
         if not cache_path.is_file():
@@ -1514,6 +1517,8 @@ class StudyDatabase:
         safe_name = _extract_media_filename(filename)
         if not safe_name:
             return ""
+        if safe_name in self._missing_chat_media:
+            return ""
         cache_dir = self._get_media_cache_dir("chat_media")
         local_file = cache_dir / safe_name
         if local_file.is_file() and local_file.stat().st_size > 0:
@@ -1526,6 +1531,7 @@ class StudyDatabase:
             allow_404=True,
         )
         if resp is None:
+            self._missing_chat_media.add(safe_name)
             return ""
 
         tmp_file = cache_dir / f".{safe_name}.{secrets.token_hex(4)}.tmp"

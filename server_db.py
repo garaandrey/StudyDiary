@@ -3153,3 +3153,22 @@ class StudyDatabase:
         self.conn.commit()
         remaining = int(self.conn.execute(f"SELECT COUNT(*) FROM chat_messages WHERE {col} = 0").fetchone()[0])
         return {"ok": True, "updated": updated, "unread_count": remaining, "role": reader}
+
+    def clear_chat_image_filenames(self, filenames: list[str] | set[str] | tuple[str, ...]) -> int:
+        """Очищает image_filename у сообщений чата, чьи файлы были удалены при ротации хранилища."""
+        cleaned = sorted({extract_media_filename(name) for name in filenames if extract_media_filename(name)})
+        if not cleaned:
+            return 0
+        cur = self.conn.cursor()
+        total_updated = 0
+        chunk_size = 200
+        for idx in range(0, len(cleaned), chunk_size):
+            batch = cleaned[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in batch)
+            cur.execute(
+                f"UPDATE chat_messages SET image_filename = '' WHERE image_filename IN ({placeholders})",
+                batch,
+            )
+            total_updated += int(cur.rowcount or 0)
+        self.conn.commit()
+        return total_updated
