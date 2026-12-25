@@ -287,12 +287,17 @@ def _resolve_updates_dir() -> Path:
 
 
 def _find_update_file(filename: str) -> Optional[Path]:
-    primary = _resolve_updates_dir() / filename
-    if primary.is_file():
-        return primary
-    fallback = _BASE_DIR / "updates" / filename
-    if fallback.is_file():
-        return fallback
+    safe_name = server_db.extract_media_filename(filename)
+    if not safe_name or safe_name != filename:
+        return None
+    candidates = [
+        _resolve_updates_dir() / safe_name,
+        server_db.get_local_data_dir() / "updates" / safe_name,
+        _BASE_DIR / "updates" / safe_name,
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
     return None
 
 
@@ -1304,6 +1309,61 @@ def create_app(
             media_type="application/octet-stream",
             filename="StudyDiary7.exe",
         )
+
+    def _read_mobile_version_payload() -> Dict[str, Any]:
+        version_file = _find_update_file("mobile_version.json")
+        apk_file = _find_update_file("StudyDiary.apk")
+        default_payload: Dict[str, Any] = {
+            "version": "1.0.0",
+            "changelog": "",
+            "download_url": "/updates/StudyDiary.apk",
+            "download_available": apk_file is not None,
+        }
+        if version_file is None:
+            return default_payload
+        try:
+            raw = json.loads(version_file.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raw = {}
+        except Exception as exc:
+            logger.warning("Ошибка чтения %s: %s", version_file, exc)
+            return default_payload
+        return {
+            "version": str(raw.get("version") or "1.0.0").strip() or "1.0.0",
+            "changelog": str(raw.get("changelog") or "").strip(),
+            "download_url": str(raw.get("download_url") or "/updates/StudyDiary.apk").strip()
+            or "/updates/StudyDiary.apk",
+            "download_available": apk_file is not None,
+        }
+
+    def _build_mobile_apk_response() -> FileResponse:
+        apk_file = _find_update_file("StudyDiary.apk")
+        if apk_file is None or not apk_file.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Файл обновления StudyDiary.apk не найден на сервере.",
+            )
+        return FileResponse(
+            path=str(apk_file),
+            media_type="application/vnd.android.package-archive",
+            filename="StudyDiary.apk",
+        )
+
+    @router.get("/mobile/version")
+    def get_mobile_version() -> Dict[str, Any]:
+        return _read_mobile_version_payload()
+
+    @router.get("/mobile/download")
+    def download_mobile_apk() -> FileResponse:
+        return _build_mobile_apk_response()
+
+    @app.get("/updates/mobile_version.json")
+    def public_mobile_version_json() -> Dict[str, Any]:
+        return _read_mobile_version_payload()
+
+    @app.get("/updates/StudyDiary.apk")
+    def public_mobile_apk() -> FileResponse:
+        return _build_mobile_apk_response()
 
     app.include_router(router)
     return app

@@ -1,0 +1,415 @@
+# -*- coding: utf-8 -*-
+"""
+Вкладка «Чат»: автообновление каждые 4 секунды, отправка текста и фото (FilePicker),
+полноэкранный просмотр фото без лишних инструментов (только «Сохранить» и «Закрыть»).
+"""
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+import flet as ft
+
+from api_client import ApiError, DiaryApiClient, extract_safe_filename
+from theme import COLORS, ROLE_META, format_chat_time, is_parent_role
+
+ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".jfif", ".webp", ".gif", ".bmp"}
+
+
+def _save_image_to_device_downloads(filename: str, raw_bytes: bytes) -> Path:
+    """Сохраняет изображение в папку Загрузки/Галерея телефона."""
+    safe_name = extract_safe_filename(filename) or "chat_photo.jpg"
+    candidates = [
+        Path("/storage/emulated/0/Download"),
+        Path("/storage/emulated/0/Pictures/StudyDiary"),
+        Path.home() / "Downloads",
+        Path(tempfile.gettempdir()) / "StudyDiaryDownloads",
+    ]
+    last_err: Optional[Exception] = None
+    for folder in candidates:
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            dest = folder / safe_name
+            if dest.exists():
+                stem, suffix = dest.stem, dest.suffix
+                idx = 1
+                while (folder / f"{stem}_{idx}{suffix}").exists():
+                    idx += 1
+                dest = folder / f"{stem}_{idx}{suffix}"
+            dest.write_bytes(raw_bytes)
+            return dest
+        except OSError as exc:
+            last_err = exc
+    raise RuntimeError(f"Не удалось сохранить файл: {last_err}")
+
+
+class ChatTab:
+    """Экран семейного чата с загрузкой фото и полноэкранным просмотром."""
+
+    def __init__(
+        self,
+        page: ft.Page,
+        get_client: Callable[[], Optional[DiaryApiClient]],
+        get_role: Callable[[], str],
+        on_unread_changed: Callable[[int], None],
+        notify: Callable[[str, str], None],
+    ) -> None:
+        self.page = page
+        self._get_client = get_client
+        self._get_role = get_role
+        self._on_unread_changed = on_unread_changed
+        self._notify = notify
+
+        self._messages: list[dict[str, Any]] = []
+        self._last_sig: tuple[int, int, int] = (-1, -1, -1)
+        self._pending_file_path: Optional[str] = None
+        self._pending_file_name: str = ""
+        self._is_active: bool = False
+
+        self.file_picker = ft.FilePicker(on_result=self._on_file_picked)
+        self.page.overlay.append(self.file_picker)
+
+        # Полноэкранный просмотр фото поверх всего интерфейса — строго 2 кнопки: «Сохранить» и «Закрыть»
+        self._viewer_filename: str = ""
+        self._viewer_image = ft.Image(fit=ft.ImageFit.CONTAIN, expand=True)
+        self._viewer_overlay = ft.Container(
+            visible=False,
+            left=0,
+            top=0,
+            right=0,
+            bottom=0,
+            bgcolor="#F2000000",
+            padding=ft.padding.symmetric(horizontal=12, vertical=16),
+            content=ft.SafeArea(
+                expand=True,
+                content=ft.Column(
+                    expand=True,
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        ft.Container(expand=True, alignment=ft.alignment.center, content=self._viewer_image),
+                        ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_EVENLY,
+                            controls=[
+                                ft.ElevatedButton(
+                                    "Сохранить",
+                                    icon=ft.Icons.DOWNLOAD,
+                                    bgcolor=COLORS["purple"],
+                                    color="#FFFFFF",
+                                    on_click=lambda e: self.page.run_task(self._save_viewer_photo),
+                                ),
+                                ft.ElevatedButton(
+                                    "Закрыть",
+                                    icon=ft.Icons.CLOSE,
+                                    bgcolor="#334155",
+                                    color="#FFFFFF",
+                                    on_click=self._close_viewer,
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+            ),
+        )
+        self.page.overlay.append(self._viewer_overlay)
+
+        self.feed_list = ft.ListView(expand=True, spacing=10, padding=ft.padding.all(8), auto_scroll=True)
+        self.attach_label = ft.Text("", size=12, color=COLORS["purple"], expand=True)
+        self.attach_bar = ft.Container(
+            visible=False,
+            bgcolor=COLORS["purple_soft"],
+            border_radius=10,
+            padding=ft.padding.symmetric(horizontal=10, vertical=6),
+            content=ft.Row(
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Icon(ft.Icons.IMAGE_OUTLINED, size=18, color=COLORS["purple"]),
+                    self.attach_label,
+                    ft.IconButton(
+                        icon=ft.Icons.CLOSE,
+                        icon_size=18,
+                        icon_color=COLORS["red_fg"],
+                        on_click=self._clear_attachment,
+                    ),
+                ],
+            ),
+        )
+
+        self.input_field = ft.TextField(
+            hint_text="Написать сообщение...",
+            multiline=True,
+            min_lines=1,
+            max_lines=3,
+            expand=True,
+            border_radius=14,
+            bgcolor=COLORS["card"],
+            border_color=COLORS["border"],
+            focused_border_color=COLORS["purple"],
+            content_padding=ft.padding.symmetric(horizontal=12, vertical=10),
+        )
+        self.send_btn = ft.IconButton(
+            icon=ft.Icons.SEND_ROUNDED,
+            icon_color="#FFFFFF",
+            bgcolor=COLORS["purple"],
+            tooltip="Отправить",
+            on_click=lambda e: self.page.run_task(self._send_message),
+        )
+
+        chat_column = ft.Column(
+            expand=True,
+            spacing=8,
+            controls=[
+                self.feed_list,
+                self.attach_bar,
+                ft.Container(
+                    bgcolor=COLORS["card"],
+                    border=ft.border.all(1, COLORS["border"]),
+                    border_radius=16,
+                    padding=ft.padding.symmetric(horizontal=6, vertical=6),
+                    content=ft.Row(
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        spacing=4,
+                        controls=[
+                            ft.IconButton(
+                                icon=ft.Icons.ATTACH_FILE_ROUNDED,
+                                icon_color=COLORS["purple"],
+                                tooltip="Прикрепить фото",
+                                on_click=self._pick_photo,
+                            ),
+                            self.input_field,
+                            self.send_btn,
+                        ],
+                    ),
+                ),
+            ],
+        )
+        self.root = chat_column
+
+    @property
+    def reader_role(self) -> str:
+        return "parents" if is_parent_role(self._get_role()) else "student"
+
+    def set_active(self, active: bool) -> None:
+        self._is_active = active
+
+    def reset_state(self) -> None:
+        self._last_sig = (-1, -1, -1)
+        self._messages = []
+        self._clear_attachment()
+        self._close_viewer()
+
+    def _pick_photo(self, _e=None) -> None:
+        self.file_picker.pick_files(
+            allow_multiple=False,
+            file_type=ft.FilePickerFileType.IMAGE,
+        )
+
+    def _on_file_picked(self, e: ft.FilePickerResultEvent) -> None:
+        if not e.files:
+            return
+        picked = e.files[0]
+        if not picked.path:
+            self._notify("Не удалось получить путь к выбранному файлу.", COLORS["red_fg"])
+            return
+        ext = Path(picked.name or picked.path).suffix.lower()
+        if ext and ext not in ALLOWED_IMAGE_EXTS:
+            self._notify(f"Формат {ext} не поддерживается.", COLORS["red_fg"])
+            return
+        self._pending_file_path = picked.path
+        self._pending_file_name = picked.name or Path(picked.path).name
+        self.attach_label.value = f"Фото: {self._pending_file_name}"
+        self.attach_bar.visible = True
+        self.page.update()
+
+    def _clear_attachment(self, _e=None) -> None:
+        self._pending_file_path = None
+        self._pending_file_name = ""
+        self.attach_label.value = ""
+        self.attach_bar.visible = False
+        try:
+            self.page.update()
+        except Exception:
+            pass
+
+    def _open_viewer(self, filename: str, img_b64: str) -> None:
+        self._viewer_filename = filename
+        self._viewer_image.src_base64 = img_b64
+        self._viewer_overlay.visible = True
+        self.page.update()
+
+    def _close_viewer(self, _e=None) -> None:
+        self._viewer_overlay.visible = False
+        self._viewer_filename = ""
+        try:
+            self.page.update()
+        except Exception:
+            pass
+
+    async def _save_viewer_photo(self) -> None:
+        client = self._get_client()
+        if client is None or not self._viewer_filename:
+            return
+        try:
+            raw = await client.download_chat_media(self._viewer_filename)
+            if not raw:
+                self._notify("Файл недоступен для сохранения.", COLORS["red_fg"])
+                return
+            saved = _save_image_to_device_downloads(self._viewer_filename, raw)
+            self._notify(f"Сохранено: {saved.name}", COLORS["green_fg"])
+        except Exception as exc:
+            self._notify(f"Ошибка сохранения: {exc}", COLORS["red_fg"])
+
+    async def refresh(self, force: bool = False) -> None:
+        client = self._get_client()
+        if client is None:
+            return
+        try:
+            data = await client.get_chat_messages(role=self.reader_role, limit=80)
+        except ApiError:
+            return
+
+        msgs = list(data.get("messages") or [])
+        unread = int(data.get("unread_count") or 0)
+        self._messages = msgs
+
+        if self._is_active and unread > 0:
+            try:
+                await client.mark_chat_read(role=self.reader_role)
+                unread = 0
+            except ApiError:
+                pass
+        self._on_unread_changed(unread)
+
+        latest_id = int(msgs[-1]["id"]) if msgs else 0
+        img_cnt = sum(1 for m in msgs if str(m.get("image_filename") or "").strip())
+        sig = (len(msgs), latest_id, img_cnt)
+        if not force and sig == self._last_sig:
+            return
+        self._last_sig = sig
+        await self._render_messages(msgs)
+
+    async def _render_messages(self, messages: list[dict[str, Any]]) -> None:
+        client = self._get_client()
+        if not messages:
+            self.feed_list.controls = [
+                ft.Container(
+                    padding=32,
+                    alignment=ft.alignment.center,
+                    content=ft.Text(
+                        "Сообщений пока нет.\nНапишите вопрос или отправьте фото!",
+                        text_align=ft.TextAlign.CENTER,
+                        color=COLORS["muted"],
+                    ),
+                )
+            ]
+            self.page.update()
+            return
+        cur_parent = is_parent_role(self._get_role())
+        rows: list[ft.Control] = []
+        for msg in messages:
+            rows.append(await self._build_message_row(msg, cur_parent, client))
+        self.feed_list.controls = rows
+        self.page.update()
+
+    async def _build_message_row(
+        self,
+        msg: dict[str, Any],
+        cur_parent: bool,
+        client: Optional[DiaryApiClient],
+    ) -> ft.Control:
+        s_role = str(msg.get("sender_role") or "student")
+        is_own = (s_role in ("dad", "mom")) if cur_parent else (s_role == "student")
+        meta = ROLE_META.get(s_role, ROLE_META["student"])
+        sender_name = str(msg.get("sender_name") or "").strip() or meta["label"]
+        time_str = format_chat_time(str(msg.get("created_at") or ""))
+
+        bubble_controls: list[ft.Control] = [
+            ft.Row(
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                spacing=10,
+                controls=[
+                    ft.Text(f"{meta['icon']} {sender_name}", size=11.5, weight=ft.FontWeight.BOLD, color=meta["color"]),
+                    ft.Text(time_str, size=10.5, color="#94A3B8"),
+                ],
+            )
+        ]
+
+        img_filename = str(msg.get("image_filename") or "").strip()
+        text_val = str(msg.get("text") or "").strip()
+        img_rendered = False
+
+        if img_filename and client is not None:
+            b64 = await client.get_cached_media_b64(img_filename)
+            if b64:
+                bubble_controls.append(
+                    ft.GestureDetector(
+                        on_tap=lambda e, fn=img_filename, data=b64: self._open_viewer(fn, data),
+                        content=ft.ClipRRect(
+                            border_radius=10,
+                            child=ft.Image(src_base64=b64, width=220, height=180, fit=ft.ImageFit.COVER),
+                        ),
+                    )
+                )
+                img_rendered = True
+
+        if not img_rendered and (img_filename or not text_val):
+            bubble_controls.append(
+                ft.Container(
+                    bgcolor="#F1F5F9",
+                    border_radius=8,
+                    padding=8,
+                    content=ft.Text("🖼 Изображение удалено из архива", size=11.5, italic=True, color="#64748B"),
+                )
+            )
+
+        if text_val:
+            bubble_controls.append(ft.Text(text_val, size=13.5, color=COLORS["text"], selectable=True))
+
+        bubble = ft.Container(
+            bgcolor=COLORS["purple_soft"] if is_own else COLORS["card"],
+            border=ft.border.all(1, "#D8B4FE" if is_own else COLORS["border"]),
+            border_radius=14,
+            padding=ft.padding.symmetric(horizontal=12, vertical=8),
+            width=285,
+            content=ft.Column(spacing=5, tight=True, controls=bubble_controls),
+        )
+        return ft.Row(
+            alignment=ft.MainAxisAlignment.END if is_own else ft.MainAxisAlignment.START,
+            controls=[bubble],
+        )
+
+    async def _send_message(self) -> None:
+        client = self._get_client()
+        if client is None:
+            return
+        text = (self.input_field.value or "").strip()
+        has_file = bool(self._pending_file_path)
+        if not text and not has_file:
+            return
+
+        self.send_btn.disabled = True
+        self.page.update()
+        try:
+            image_filename = ""
+            if self._pending_file_path:
+                raw = Path(self._pending_file_path).read_bytes()
+                image_filename = await client.upload_chat_media(self._pending_file_name or "photo.jpg", raw)
+
+            role = self._get_role()
+            sender_name = "Папа" if role == "dad" else ("Мама" if role == "mom" else "")
+            await client.send_chat_message(
+                sender_role=role,
+                sender_name=sender_name,
+                text=text,
+                image_filename=image_filename,
+            )
+            self.input_field.value = ""
+            self._clear_attachment()
+            await self.refresh(force=True)
+        except Exception as exc:
+            self._notify(f"Ошибка отправки: {exc}", COLORS["red_fg"])
+        finally:
+            self.send_btn.disabled = False
+            self.page.update()
