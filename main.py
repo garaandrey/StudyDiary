@@ -876,6 +876,12 @@ class MainWindow(QMainWindow):
             self.chat_overlay.poll_messages(notify=True)
 
     def _on_new_chat_message(self, msg: dict[str, Any]) -> None:
+        try:
+            if self.db.get_setting("notifications_enabled", "1") != "1":
+                return
+        except Exception:
+            pass
+
         s_role = str(msg.get("sender_role") or "student")
         sender_name = str(msg.get("sender_name") or "").strip() or (
             "Мама" if s_role == "mom" else ("Папа" if s_role == "dad" else "Ученик")

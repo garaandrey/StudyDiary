@@ -28,6 +28,12 @@ from PySide6.QtWidgets import (
 
 from database import StudyDatabase
 
+try:
+    from sound_fx import play_chat_notification_sound
+except Exception:
+    def play_chat_notification_sound() -> bool:
+        return False
+
 ALLOWED_CHAT_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".jfif", ".webp", ".gif", ".bmp"}
 CHAT_IMAGE_FILE_FILTER = "Изображения (*.png *.jpg *.jpeg *.jfif *.JFIF *.webp *.gif *.bmp)"
 
@@ -645,6 +651,12 @@ class FamilyChatPanel(QFrame):
             return s_role == "student"
         return s_role in ("mom", "dad")
 
+    def _is_notifications_enabled(self) -> bool:
+        try:
+            return self.db.get_setting("notifications_enabled", "1") == "1"
+        except Exception:
+            return True
+
     def poll_messages(self, notify: bool = True) -> None:
         """
         Вызывается по фоновому таймеру MainWindow._on_tick().
@@ -671,8 +683,11 @@ class FamilyChatPanel(QFrame):
             self._last_seen_other_id = latest_other_id
         elif latest_other is not None and latest_other_id > int(self._last_seen_other_id or 0):
             self._last_seen_other_id = latest_other_id
-            if notify and not self.isVisible() and self._on_new_remote_message is not None:
-                self._on_new_remote_message(latest_other)
+            if notify:
+                if self._is_notifications_enabled():
+                    play_chat_notification_sound()
+                if not self.isVisible() and self._on_new_remote_message is not None:
+                    self._on_new_remote_message(latest_other)
 
         self._messages = msgs
 

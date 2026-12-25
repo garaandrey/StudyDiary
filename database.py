@@ -514,6 +514,83 @@ def xp_to_level_info(total_xp: int, total_topics: int = 109) -> dict[str, int]:
 # Загрузка клиентской конфигурации (.env / config.json) и работа с медиафайлами
 # -----------------------------------------------------------------------------
 
+LEGACY_SERVER_URL = "http://72.4.65.77:8000"
+DEFAULT_HTTPS_SERVER_URL = "https://72.4.65.77.sslip.io"
+
+
+def _is_legacy_server_url(raw_url: Optional[str]) -> bool:
+    """Проверяет, является ли URL устаревшим HTTP-адресом сервера."""
+    if not raw_url:
+        return False
+    return str(raw_url).strip().rstrip("/").lower() == LEGACY_SERVER_URL
+
+
+def _migrate_legacy_url_in_env_file(env_path: Path) -> bool:
+    """
+    Если в .env в DIARY_SERVER_URL указан старый адрес http://72.4.65.77:8000,
+    атомарно заменяет его на https://72.4.65.77.sslip.io, сохраняя остальные строки и формат файла.
+    """
+    if not env_path.is_file():
+        return False
+    try:
+        original_text = env_path.read_text(encoding="utf-8")
+    except Exception:
+        return False
+
+    changed = False
+    new_lines: list[str] = []
+    for raw_line in original_text.splitlines(keepends=True):
+        if raw_line.endswith("\r\n"):
+            body, eol = raw_line[:-2], "\r\n"
+        elif raw_line.endswith("\n"):
+            body, eol = raw_line[:-1], "\n"
+        elif raw_line.endswith("\r"):
+            body, eol = raw_line[:-1], "\r"
+        else:
+            body, eol = raw_line, ""
+
+        stripped = body.lstrip("\ufeff").strip()
+        if not stripped or stripped.startswith("#") or "=" not in body:
+            new_lines.append(raw_line)
+            continue
+
+        raw_key, raw_rhs = body.split("=", 1)
+        if raw_key.lstrip("\ufeff").strip() != "DIARY_SERVER_URL":
+            new_lines.append(raw_line)
+            continue
+
+        val_part = raw_rhs.strip()
+        quote_char = ""
+        unquoted = val_part
+        if len(val_part) >= 2 and val_part[0] == val_part[-1] and val_part[0] in ("'", '"'):
+            quote_char = val_part[0]
+            unquoted = val_part[1:-1]
+
+        if _is_legacy_server_url(unquoted):
+            replaced_val = f"{quote_char}{DEFAULT_HTTPS_SERVER_URL}{quote_char}" if quote_char else DEFAULT_HTTPS_SERVER_URL
+            new_lines.append(f"{raw_key}={replaced_val}{eol}")
+            changed = True
+        else:
+            new_lines.append(raw_line)
+
+    if not changed:
+        return False
+
+    updated_text = "".join(new_lines)
+    tmp_path = env_path.parent / f".{env_path.name}.{secrets.token_hex(4)}.tmp"
+    try:
+        tmp_path.write_text(updated_text, encoding="utf-8")
+        os.replace(tmp_path, env_path)
+    except Exception:
+        pass
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return True
+
 
 def _parse_env_file(env_path: Path) -> dict[str, str]:
     """Читает пары KEY=VALUE из .env файла без перезаписи уже заданных env-переменных."""
@@ -576,6 +653,8 @@ def _resolve_client_config(
     base_dir = get_app_base_dir()
     env_vals: dict[str, str] = {}
     app_env = base_dir / ".env"
+    if app_env.is_file():
+        _migrate_legacy_url_in_env_file(app_env)
     if not is_frozen:
         cwd_env = Path.cwd() / ".env"
         if cwd_env.is_file() and cwd_env.resolve() != app_env.resolve():
@@ -599,18 +678,23 @@ def _resolve_client_config(
                 return str(val).strip()
         return default
 
-    resolved_url = _pick(
-        server_url,
-        "DIARY_SERVER_URL",
-        ("server_url", "api_url", "DIARY_SERVER_URL"),
-        "http://127.0.0.1:8000",
-    ).rstrip("/")
     resolved_key = _pick(
         api_key,
         "DIARY_API_KEY",
         ("api_key", "DIARY_API_KEY"),
         "",
     )
+    fallback_url = DEFAULT_HTTPS_SERVER_URL if resolved_key else "http://127.0.0.1:8000"
+    resolved_url = _pick(
+        server_url,
+        "DIARY_SERVER_URL",
+        ("server_url", "api_url", "DIARY_SERVER_URL"),
+        fallback_url,
+    ).rstrip("/")
+    if not (server_url is not None and str(server_url).strip()) and _is_legacy_server_url(resolved_url):
+        resolved_url = DEFAULT_HTTPS_SERVER_URL
+        if _is_legacy_server_url(os.environ.get("DIARY_SERVER_URL", "")):
+            os.environ["DIARY_SERVER_URL"] = DEFAULT_HTTPS_SERVER_URL
     raw_timeout = _pick(
         timeout,
         "DIARY_REQUEST_TIMEOUT",

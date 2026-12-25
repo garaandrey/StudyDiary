@@ -18,6 +18,7 @@ a = Analysis(
         'PySide6.QtWidgets',
         'version',
         'chat_widget',
+        'sound_fx',
         'updater',
         'requests',
         'requests.adapters',
