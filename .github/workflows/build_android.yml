@@ -152,7 +152,7 @@ jobs:
             --product "Дневник" \
             --build-version "${{ steps.ver.outputs.version }}" \
             --build-number "${{ steps.ver.outputs.build_number }}" \
-            --yes
+           
           ls -lh build/apk/
 
       - name: Prepare flat mobile release payload (StudyDiary.apk + mobile_version.json)
