@@ -1027,9 +1027,13 @@ class PasswordDialog(QDialog):
         row = QHBoxLayout()
         cancel = QPushButton("Отмена")
         cancel.setProperty("btn", "secondary")
+        cancel.setAutoDefault(False)
+        cancel.setDefault(False)
         cancel.clicked.connect(self.reject)
         self.ok_btn = QPushButton("Войти")
         self.ok_btn.setProperty("btn", "primary")
+        self.ok_btn.setAutoDefault(False)
+        self.ok_btn.setDefault(False)
         self.ok_btn.clicked.connect(self._check)
         row.addStretch()
         row.addWidget(cancel)
@@ -1162,6 +1166,8 @@ class RoleLoginDialog(QDialog):
         st_btn = QPushButton("Войти как ученик")
         st_btn.setProperty("btn", "primary")
         st_btn.setMinimumHeight(40)
+        st_btn.setAutoDefault(False)
+        st_btn.setDefault(False)
         st_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         st_btn.clicked.connect(self._enter_student)
         st_lay.addWidget(st_btn)
@@ -1209,6 +1215,8 @@ class RoleLoginDialog(QDialog):
         ad_btn = QPushButton("Войти как админ")
         ad_btn.setProperty("btn", "secondary")
         ad_btn.setMinimumHeight(38)
+        ad_btn.setAutoDefault(False)
+        ad_btn.setDefault(False)
         ad_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         ad_btn.clicked.connect(self._enter_admin)
 
@@ -1268,6 +1276,8 @@ class RoleLoginDialog(QDialog):
         dv_btn = QPushButton("Войти как разработчик")
         dv_btn.setProperty("btn", "secondary")
         dv_btn.setMinimumHeight(38)
+        dv_btn.setAutoDefault(False)
+        dv_btn.setDefault(False)
         dv_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         dv_btn.clicked.connect(self._enter_dev)
 
@@ -1312,11 +1322,29 @@ class RoleLoginDialog(QDialog):
         elif saved_admin:
             self.pwd_edit.setFocus()
 
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if self.dev_pwd_edit.hasFocus():
+                self._enter_dev()
+                event.accept()
+                return
+            if self.pwd_edit.hasFocus():
+                self._enter_admin()
+                event.accept()
+                return
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def _enter_student(self) -> None:
+        if self.result() == QDialog.DialogCode.Accepted:
+            return
         self.selected_role = "student"
         self.accept()
 
     def _enter_admin(self) -> None:
+        if self.result() == QDialog.DialogCode.Accepted:
+            return
         pwd = self.pwd_edit.text()
         if self.db.verify_password(pwd):
             if self.admin_remember_chk.isChecked():
@@ -1332,6 +1360,8 @@ class RoleLoginDialog(QDialog):
             self.pwd_edit.setFocus()
 
     def _enter_dev(self) -> None:
+        if self.result() == QDialog.DialogCode.Accepted:
+            return
         pwd = self.dev_pwd_edit.text()
         if self.db.check_dev_password(pwd):
             if self.dev_remember_chk.isChecked():

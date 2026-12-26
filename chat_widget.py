@@ -349,7 +349,7 @@ class FamilyChatPanel(QFrame):
         )
         self.setFixedSize(430, 560)
         self._build_ui()
-        self.set_admin_mode(self._is_admin)
+        self.set_admin_mode(self._is_admin, is_dev=self._is_dev)
         self.hide()
 
     @property

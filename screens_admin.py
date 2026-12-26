@@ -1251,6 +1251,10 @@ class SettingsAdminScreen(QWidget):
         self.is_dev = bool(is_dev)
         if hasattr(self, "dev_tools_card") and self.dev_tools_card is not None:
             self.dev_tools_card.setVisible(self.is_dev)
+        if hasattr(self, "tabs") and hasattr(self, "_dev_tab_index"):
+            self.tabs.setTabVisible(self._dev_tab_index, self.is_dev)
+            if not self.is_dev and self.tabs.currentIndex() == self._dev_tab_index:
+                self.tabs.setCurrentIndex(0)
         if self.is_dev:
             self._load_dev_tools_status()
 
@@ -1285,6 +1289,8 @@ class SettingsAdminScreen(QWidget):
         self.tabs.addTab(self._build_topics_tab(), "Админ: Темы")
         self.tabs.addTab(self._build_textbooks_tab(), "Админ: Учебники")
         self.tabs.addTab(self._build_history_tab(), "Админ: Пройденные темы")
+        self._dev_tab_index = self.tabs.addTab(self._build_dev_tools_tab(), "🛠 Инструменты разработчика")
+        self.tabs.setTabVisible(self._dev_tab_index, self.is_dev)
         root.addWidget(self.tabs, 1)
 
     def refresh(self) -> None:
@@ -1431,11 +1437,23 @@ class SettingsAdminScreen(QWidget):
         pwf.addWidget(change_pwd_btn, alignment=Qt.AlignmentFlag.AlignRight)
         lay.addWidget(pwd_card)
 
-        # Карточка 4: Инструменты разработчика (видна строго при is_dev=True)
+        lay.addStretch()
+        scroll.setWidget(body)
+        return scroll
+
+    def _build_dev_tools_tab(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(14)
+
         self.dev_tools_card = self._build_dev_tools_card()
         self.dev_tools_card.setVisible(self.is_dev)
         lay.addWidget(self.dev_tools_card)
-
         lay.addStretch()
         scroll.setWidget(body)
         return scroll

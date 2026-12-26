@@ -459,6 +459,15 @@ class MainWindow(QMainWindow):
             sb_lay.addWidget(btn)
             self.nav_buttons[key] = btn
 
+        self.dev_nav_btn = QPushButton("🛠   Разработчик")
+        self.dev_nav_btn.setProperty("nav", "true")
+        self.dev_nav_btn.setProperty("active", "false")
+        self.dev_nav_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dev_nav_btn.setToolTip("Инструменты разработчика")
+        self.dev_nav_btn.clicked.connect(self._open_dev_tools)
+        self.dev_nav_btn.hide()
+        sb_lay.addWidget(self.dev_nav_btn)
+
         sb_lay.addStretch()
 
         self.sidebar_footer = QLabel(
@@ -543,6 +552,7 @@ class MainWindow(QMainWindow):
             self.collapse_btn.setToolTip("Развернуть меню")
             for key, icon_txt, _ in self.NAV_ITEMS:
                 self.nav_buttons[key].setText(icon_txt)
+            self.dev_nav_btn.setText("🛠")
             self.sidebar_footer.hide()
         else:
             self.sidebar.setFixedWidth(248)
@@ -550,6 +560,7 @@ class MainWindow(QMainWindow):
             self.collapse_btn.setToolTip("Свернуть меню")
             for key, icon_txt, label in self.NAV_ITEMS:
                 self.nav_buttons[key].setText(f"{icon_txt}   {label}")
+            self.dev_nav_btn.setText("🛠   Разработчик")
             self.sidebar_footer.show()
 
     def apply_role(self, role: str, notify: bool = False) -> None:
@@ -567,11 +578,12 @@ class MainWindow(QMainWindow):
 
         self.settings_btn.setVisible(admin_on)
         self.admin_banner.setVisible(admin_on)
+        self.dev_nav_btn.setVisible(dev_on)
         if dev_on:
             self.admin_banner_lbl.setText(
                 "🛠  Режим разработчика — полная свобода администратора + инструменты разработчика."
             )
-            self.role_btn.setText("🛠  Разработчик")
+            self.role_btn.setText("🛠  [Разработчик]")
             self.role_btn.setProperty("rolepill", "admin")
             self.role_btn.setToolTip("Вы в режиме Разработчика. Нажмите, чтобы перейти в режим Ученика.")
         elif admin_on:
@@ -699,6 +711,13 @@ class MainWindow(QMainWindow):
             self.apply_role(dlg.authenticated_role, notify=False)
         if self.current_page != "settings":
             self.navigate_to("settings")
+
+    def _open_dev_tools(self) -> None:
+        if not self.is_dev:
+            return
+        self.navigate_to("settings")
+        if hasattr(self.settings_screen, "_dev_tab_index"):
+            self.settings_screen.tabs.setCurrentIndex(self.settings_screen._dev_tab_index)
 
     def force_full_sync(self) -> None:
         """Принудительная полная синхронизация всех экранов, фона, баланса и чата с сервером."""
