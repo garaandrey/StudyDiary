@@ -73,7 +73,7 @@ class ChatTab:
 
         # Полноэкранный просмотр фото поверх всего интерфейса — строго 2 кнопки: «Сохранить» и «Закрыть»
         self._viewer_filename: str = ""
-        self._viewer_image = ft.Image(fit=ft.ImageFit.CONTAIN, expand=True)
+        self._viewer_img_host = ft.Container(expand=True, alignment=ft.alignment.center)
         self._viewer_overlay = ft.Container(
             visible=False,
             left=0,
@@ -89,7 +89,7 @@ class ChatTab:
                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                     horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                     controls=[
-                        ft.Container(expand=True, alignment=ft.alignment.center, content=self._viewer_image),
+                        self._viewer_img_host,
                         ft.Row(
                             alignment=ft.MainAxisAlignment.SPACE_EVENLY,
                             controls=[
@@ -235,13 +235,14 @@ class ChatTab:
 
     def _open_viewer(self, filename: str, img_b64: str) -> None:
         self._viewer_filename = filename
-        self._viewer_image.src_base64 = img_b64
+        self._viewer_img_host.content = ft.Image(src_base64=img_b64, fit=ft.ImageFit.CONTAIN, expand=True)
         self._viewer_overlay.visible = True
         self.page.update()
 
     def _close_viewer(self, _e=None) -> None:
         self._viewer_overlay.visible = False
         self._viewer_filename = ""
+        self._viewer_img_host.content = None
         try:
             self.page.update()
         except Exception:
@@ -346,9 +347,16 @@ class ChatTab:
                 bubble_controls.append(
                     ft.GestureDetector(
                         on_tap=lambda e, fn=img_filename, data=b64: self._open_viewer(fn, data),
-                        content=ft.ClipRRect(
-                            border_radius=10,
-                            child=ft.Image(src_base64=b64, width=220, height=180, fit=ft.ImageFit.COVER),
+                        content=ft.Container(
+                            border_radius=ft.border_radius.all(12),
+                            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                            content=ft.Image(
+                                src_base64=b64,
+                                width=220,
+                                height=180,
+                                fit=ft.ImageFit.COVER,
+                                border_radius=ft.border_radius.all(12),
+                            ),
                         ),
                     )
                 )

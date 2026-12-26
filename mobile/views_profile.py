@@ -8,7 +8,7 @@ from typing import Any, Awaitable, Callable, Optional
 import flet as ft
 
 from api_client import ApiError, DiaryApiClient
-from theme import COLORS, ROLE_META, role_label
+from theme import COLORS, ROLE_META, is_parent_role, role_label
 from updater import check_and_prompt_update
 from version import MOBILE_VERSION
 
@@ -90,6 +90,37 @@ class ProfileTab:
             for rkey, meta in ROLE_META.items()
         ]
 
+        settings_controls: list[ft.Control] = []
+        if is_parent_role(cur_role):
+            settings_controls.extend(
+                [
+                    ft.Text("Сменить роль", size=14.5, weight=ft.FontWeight.BOLD, color=COLORS["text"]),
+                    ft.Row(spacing=8, controls=role_buttons),
+                    ft.Divider(height=6, color=COLORS["border"]),
+                ]
+            )
+        settings_controls.extend(
+            [
+                ft.Row(
+                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    controls=[
+                        ft.Text(f"Версия: {MOBILE_VERSION}", size=12.5, color=COLORS["muted"]),
+                        ft.OutlinedButton(
+                            "Проверить обновления",
+                            icon=ft.Icons.SYSTEM_UPDATE_ALT,
+                            on_click=lambda e: self.page.run_task(check_and_prompt_update, self.page, MOBILE_VERSION, True),
+                        ),
+                    ],
+                ),
+                ft.OutlinedButton(
+                    "Выйти из аккаунта",
+                    icon=ft.Icons.LOGOUT,
+                    style=ft.ButtonStyle(color=COLORS["red_fg"]),
+                    on_click=lambda e: self.page.run_task(self._on_logout),
+                ),
+            ]
+        )
+
         controls: list[ft.Control] = [
             ft.Container(
                 gradient=ft.LinearGradient(colors=[COLORS["purple"], COLORS["purple_2"]]),
@@ -141,31 +172,7 @@ class ProfileTab:
                 border=ft.border.all(1, COLORS["border"]),
                 border_radius=16,
                 padding=14,
-                content=ft.Column(
-                    spacing=10,
-                    controls=[
-                        ft.Text("Сменить роль", size=14.5, weight=ft.FontWeight.BOLD, color=COLORS["text"]),
-                        ft.Row(spacing=8, controls=role_buttons),
-                        ft.Divider(height=6, color=COLORS["border"]),
-                        ft.Row(
-                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                            controls=[
-                                ft.Text(f"Версия: {MOBILE_VERSION}", size=12.5, color=COLORS["muted"]),
-                                ft.OutlinedButton(
-                                    "Проверить обновления",
-                                    icon=ft.Icons.SYSTEM_UPDATE_ALT,
-                                    on_click=lambda e: self.page.run_task(check_and_prompt_update, self.page, MOBILE_VERSION, True),
-                                ),
-                            ],
-                        ),
-                        ft.OutlinedButton(
-                            "Выйти из аккаунта",
-                            icon=ft.Icons.LOGOUT,
-                            style=ft.ButtonStyle(color=COLORS["red_fg"]),
-                            on_click=lambda e: self.page.run_task(self._on_logout),
-                        ),
-                    ],
-                ),
+                content=ft.Column(spacing=10, controls=settings_controls),
             ),
             ft.Text("Достижения", size=15, weight=ft.FontWeight.BOLD, color=COLORS["text"]),
         ]

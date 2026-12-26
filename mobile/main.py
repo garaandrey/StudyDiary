@@ -369,7 +369,7 @@ class StudyDiaryMobileApp:
             await asyncio.sleep(CHAT_POLL_SECONDS)
 
     async def _change_role(self, new_role: str) -> None:
-        if new_role not in ROLE_META:
+        if self.role == "student" or new_role not in ROLE_META:
             return
         self.role = new_role
         self.role_pill.value = role_label(self.role)
