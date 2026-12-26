@@ -93,14 +93,16 @@ def _clear_stale_update_file(path: Path) -> None:
 def create_windows_update_script(
     current_exe: Path,
     new_exe: Path,
-    pid: int,
+    pid: int = 0,
     temp_dir: Optional[Path] = None,
 ) -> Path:
     """
-    Создаёт временный .bat-скрипт в %TEMP%, который ждёт завершения процесса по PID
-    (с защитным таймаутом), заменяет StudyDiary7.exe на StudyDiary7_new.exe,
-    запускает обновлённый .exe и удаляет сам себя.
+    Создаёт временный .bat-скрипт в %TEMP%:
+    делает короткую паузу (ping 127.0.0.1 -n 3 >nul), в цикле до 10 попыток
+    с паузой 1 сек заменяет старый .exe на новый (move /Y), сразу запускает
+    обновлённый .exe и удаляет сам .bat-файл (без tasklist | find).
     """
+    _ = pid  # сохранено в сигнатуре для обратной совместимости
     tmp_root = Path(temp_dir) if temp_dir else Path(tempfile.gettempdir())
     tmp_root.mkdir(parents=True, exist_ok=True)
     bat_path = tmp_root / f"study_diary_update_{secrets.token_hex(4)}.bat"
@@ -114,14 +116,12 @@ def create_windows_update_script(
             "@echo off",
             "chcp 65001 >nul",
             "setlocal",
-            f'set "TARGET_PID={int(pid)}"',
             f'set "CUR_EXE={cur_str}"',
             f'set "NEW_EXE={new_str}"',
             f'set "APP_DIR={exe_dir_str}"',
+            'set "_MEIPASS2="',
             "",
             "ping 127.0.0.1 -n 3 >nul",
-            'taskkill /F /PID %TARGET_PID% >nul 2>&1',
-            "ping 127.0.0.1 -n 2 >nul",
             "",
             "set /a MOVE_TRIES=0",
             ":try_replace",
@@ -131,7 +131,6 @@ def create_windows_update_script(
             "if errorlevel 1 (",
             "    set /a MOVE_TRIES+=1",
             "    if %MOVE_TRIES% LSS 10 (",
-            '        taskkill /F /PID %TARGET_PID% >nul 2>&1',
             "        ping 127.0.0.1 -n 2 >nul",
             "        goto try_replace",
             "    )",
@@ -153,8 +152,8 @@ def launch_update_script_and_exit(
     on_before_exit: Optional[Callable[[], None]] = None,
 ) -> None:
     """
-    Скрыто запускает .bat-скрипт замены .exe (без чёрного консольного окна),
-    скрывает иконку в трее и гарантированно завершает текущий процесс через os._exit(0).
+    Полностью скрыто запускает .bat-скрипт замены .exe (без чёрного консольного окна),
+    скрывает иконку в трее и завершает текущий процесс через os._exit(0).
     """
     if not getattr(sys, "frozen", False):
         raise RuntimeError("Автозамена .exe доступна только в собранной версии приложения.")
@@ -165,8 +164,12 @@ def launch_update_script_and_exit(
         pid=os.getpid(),
     )
 
+    clean_env = os.environ.copy()
+    clean_env.pop("_MEIPASS2", None)
+
     popen_kwargs: dict = {
         "cwd": str(Path(tempfile.gettempdir())),
+        "env": clean_env,
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
@@ -176,7 +179,7 @@ def launch_update_script_and_exit(
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         si = subprocess.STARTUPINFO()
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        si.wShowWindow = 0  # SW_HIDE
+        si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
         popen_kwargs["startupinfo"] = si
 
     subprocess.Popen(["cmd.exe", "/c", str(bat_path)], **popen_kwargs)
