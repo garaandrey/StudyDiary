@@ -18,6 +18,7 @@ from PySide6.QtCore import QDate, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QDateEdit,
     QDialog,
     QFileDialog,
@@ -27,13 +28,21 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
-from database import AVATARS_DIR, STUDY_START_DATE, StudyDatabase
+from database import (
+    AVATARS_DIR,
+    STUDY_START_DATE,
+    StudyDatabase,
+    clear_local_auth,
+    load_saved_auth,
+    save_local_auth,
+)
 from styles import score_palette
 
 
@@ -965,36 +974,51 @@ class TopicRatingDialog(QDialog):
 
 
 class PasswordDialog(QDialog):
-    """Окно ввода пароля для входа в режим Администратора."""
+    """Окно ввода пароля для входа в режим Администратора или Разработчика (с «Запомнить пароль»)."""
 
     def __init__(self, db: StudyDatabase, parent=None) -> None:
         super().__init__(parent)
         self.db = db
-        self.setWindowTitle("Вход в режим администратора")
-        self.setMinimumWidth(420)
+        self.authenticated_role: str = "admin"
+        self.setWindowTitle("Вход в режим управления")
+        self.setMinimumWidth(450)
         self.setModal(True)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 22, 24, 22)
         root.setSpacing(12)
 
-        title = QLabel("🛡  Вход в режим администратора")
+        title = QLabel("🛡  Вход в режим управления")
         title.setStyleSheet("font-size: 17px; font-weight: 800; color: #161926;")
         root.addWidget(title)
 
         sub = QLabel(
-            "Режим администратора позволяет добавлять и редактировать задания, "
-            "оставлять оценки и приватные комментарии, управлять расписанием, предметами и купонами."
+            "Выберите режим (Администратор или Разработчик) и введите соответствующий пароль."
         )
         sub.setWordWrap(True)
         sub.setStyleSheet("color: #5B6478; font-size: 12.5px;")
         root.addWidget(sub)
 
+        role_row = QHBoxLayout()
+        role_row.setSpacing(14)
+        self.admin_radio = QRadioButton("🛡  Администратор")
+        self.dev_radio = QRadioButton("🛠  Разработчик")
+        self.admin_radio.setChecked(True)
+        self.admin_radio.toggled.connect(self._on_role_switched)
+        role_row.addWidget(self.admin_radio)
+        role_row.addWidget(self.dev_radio)
+        role_row.addStretch()
+        root.addLayout(role_row)
+
         self.pwd_edit = QLineEdit()
         self.pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.pwd_edit.setPlaceholderText("Введите пароль администратора")
+        self.pwd_edit.setPlaceholderText("Введите пароль")
         self.pwd_edit.returnPressed.connect(self._check)
         root.addWidget(self.pwd_edit)
+
+        self.remember_chk = QCheckBox("Запомнить пароль на этом ПК")
+        self.remember_chk.toggled.connect(self._on_remember_toggled)
+        root.addWidget(self.remember_chk)
 
         self.err_lbl = QLabel("")
         self.err_lbl.setStyleSheet("color: #B91C1C; font-size: 12px; font-weight: 600;")
@@ -1004,19 +1028,63 @@ class PasswordDialog(QDialog):
         cancel = QPushButton("Отмена")
         cancel.setProperty("btn", "secondary")
         cancel.clicked.connect(self.reject)
-        ok = QPushButton("Войти как администратор")
-        ok.setProperty("btn", "primary")
-        ok.clicked.connect(self._check)
+        self.ok_btn = QPushButton("Войти")
+        self.ok_btn.setProperty("btn", "primary")
+        self.ok_btn.clicked.connect(self._check)
         row.addStretch()
         row.addWidget(cancel)
-        row.addWidget(ok)
+        row.addWidget(self.ok_btn)
         root.addLayout(row)
 
+        saved = load_saved_auth()
+        if saved.get("last_role") == "dev" and saved.get("dev"):
+            self.dev_radio.setChecked(True)
+        self._apply_saved_for_current_role()
+        self.pwd_edit.setFocus()
+
+    def _selected_target_role(self) -> str:
+        return "dev" if self.dev_radio.isChecked() else "admin"
+
+    def _on_role_switched(self) -> None:
+        self.err_lbl.setText("")
+        self._apply_saved_for_current_role()
+
+    def _apply_saved_for_current_role(self) -> None:
+        role = self._selected_target_role()
+        saved = load_saved_auth()
+        saved_pwd = str(saved.get(role) or "")
+        self.remember_chk.blockSignals(True)
+        if saved_pwd:
+            self.pwd_edit.setText(saved_pwd)
+            self.remember_chk.setChecked(True)
+        else:
+            self.pwd_edit.clear()
+            self.remember_chk.setChecked(False)
+        self.remember_chk.blockSignals(False)
+        self.pwd_edit.setPlaceholderText(
+            "Пароль разработчика" if role == "dev" else "Пароль администратора"
+        )
+        self.ok_btn.setText("Войти как разработчик" if role == "dev" else "Войти как администратор")
+
+    def _on_remember_toggled(self, checked: bool) -> None:
+        if not checked:
+            clear_local_auth(self._selected_target_role())
+
     def _check(self) -> None:
-        if self.db.verify_password(self.pwd_edit.text()):
+        role = self._selected_target_role()
+        pwd = self.pwd_edit.text()
+        valid = self.db.check_dev_password(pwd) if role == "dev" else self.db.verify_password(pwd)
+        if valid:
+            if self.remember_chk.isChecked():
+                save_local_auth(role, pwd)
+            else:
+                clear_local_auth(role)
+            self.authenticated_role = role
             self.accept()
         else:
-            self.err_lbl.setText("Неверный пароль. Попробуйте ещё раз.")
+            self.err_lbl.setText(
+                "Неверный пароль разработчика." if role == "dev" else "Неверный пароль администратора."
+            )
             self.pwd_edit.selectAll()
             self.pwd_edit.setFocus()
 
@@ -1148,18 +1216,113 @@ class RoleLoginDialog(QDialog):
         pwd_row.addWidget(ad_btn)
         ad_lay.addLayout(pwd_row)
 
+        self.admin_remember_chk = QCheckBox("Запомнить пароль (только на этом ПК)")
+        self.admin_remember_chk.toggled.connect(lambda c: None if c else clear_local_auth("admin"))
+        ad_lay.addWidget(self.admin_remember_chk)
+
         self.err_lbl = QLabel("")
         self.err_lbl.setStyleSheet("color: #B91C1C; font-size: 12px; font-weight: 600; border: none;")
         self.err_lbl.hide()
         ad_lay.addWidget(self.err_lbl)
         root.addWidget(admin_card)
 
+        # Карточка 3: Разработчик
+        dev_card = QFrame()
+        dev_card.setStyleSheet(
+            "QFrame { background: #FFFFFF; border: 1.5px solid #A7F3D0; border-radius: 16px; }"
+        )
+        dv_lay = QVBoxLayout(dev_card)
+        dv_lay.setContentsMargins(16, 14, 16, 14)
+        dv_lay.setSpacing(10)
+
+        dv_top = QHBoxLayout()
+        dv_icon = QLabel("🛠")
+        dv_icon.setFixedSize(46, 46)
+        dv_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        dv_icon.setStyleSheet(
+            "background: #065F46; color: #FFFFFF; font-size: 22px; border-radius: 13px; border: none;"
+        )
+        dv_info = QVBoxLayout()
+        dv_info.setSpacing(2)
+        dv_title = QLabel("Разработчик")
+        dv_title.setStyleSheet("font-size: 15px; font-weight: 800; color: #161926; border: none;")
+        dv_desc = QLabel(
+            "Полные права администратора + инструменты разработчика (монеты, пароли, статус сервера, синхронизация)."
+        )
+        dv_desc.setWordWrap(True)
+        dv_desc.setStyleSheet("font-size: 12px; color: #475569; border: none;")
+        dv_info.addWidget(dv_title)
+        dv_info.addWidget(dv_desc)
+        dv_top.addWidget(dv_icon)
+        dv_top.addSpacing(10)
+        dv_top.addLayout(dv_info, 1)
+        dv_lay.addLayout(dv_top)
+
+        dev_pwd_row = QHBoxLayout()
+        dev_pwd_row.setSpacing(8)
+        self.dev_pwd_edit = QLineEdit()
+        self.dev_pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.dev_pwd_edit.setPlaceholderText("Пароль разработчика")
+        self.dev_pwd_edit.returnPressed.connect(self._enter_dev)
+
+        dv_btn = QPushButton("Войти как разработчик")
+        dv_btn.setProperty("btn", "secondary")
+        dv_btn.setMinimumHeight(38)
+        dv_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        dv_btn.clicked.connect(self._enter_dev)
+
+        dev_pwd_row.addWidget(self.dev_pwd_edit, 1)
+        dev_pwd_row.addWidget(dv_btn)
+        dv_lay.addLayout(dev_pwd_row)
+
+        self.dev_remember_chk = QCheckBox("Запомнить пароль (только на этом ПК)")
+        self.dev_remember_chk.toggled.connect(lambda c: None if c else clear_local_auth("dev"))
+        dv_lay.addWidget(self.dev_remember_chk)
+
+        self.dev_err_lbl = QLabel("")
+        self.dev_err_lbl.setStyleSheet("color: #B91C1C; font-size: 12px; font-weight: 600; border: none;")
+        self.dev_err_lbl.hide()
+        dv_lay.addWidget(self.dev_err_lbl)
+        root.addWidget(dev_card)
+
+        self._prefill_saved_passwords()
+
+    def _prefill_saved_passwords(self) -> None:
+        saved = load_saved_auth()
+        saved_admin = str(saved.get("admin") or "")
+        saved_dev = str(saved.get("dev") or "")
+        if saved_admin:
+            self.pwd_edit.setText(saved_admin)
+            self.admin_remember_chk.blockSignals(True)
+            self.admin_remember_chk.setChecked(True)
+            self.admin_remember_chk.blockSignals(False)
+        if saved_dev:
+            self.dev_pwd_edit.setText(saved_dev)
+            self.dev_remember_chk.blockSignals(True)
+            self.dev_remember_chk.setChecked(True)
+            self.dev_remember_chk.blockSignals(False)
+
+        last_role = str(saved.get("last_role") or "")
+        if last_role == "dev" and saved_dev:
+            self.dev_pwd_edit.setFocus()
+        elif last_role == "admin" and saved_admin:
+            self.pwd_edit.setFocus()
+        elif saved_dev and not saved_admin:
+            self.dev_pwd_edit.setFocus()
+        elif saved_admin:
+            self.pwd_edit.setFocus()
+
     def _enter_student(self) -> None:
         self.selected_role = "student"
         self.accept()
 
     def _enter_admin(self) -> None:
-        if self.db.verify_password(self.pwd_edit.text()):
+        pwd = self.pwd_edit.text()
+        if self.db.verify_password(pwd):
+            if self.admin_remember_chk.isChecked():
+                save_local_auth("admin", pwd)
+            else:
+                clear_local_auth("admin")
             self.selected_role = "admin"
             self.accept()
         else:
@@ -1167,4 +1330,19 @@ class RoleLoginDialog(QDialog):
             self.err_lbl.show()
             self.pwd_edit.selectAll()
             self.pwd_edit.setFocus()
+
+    def _enter_dev(self) -> None:
+        pwd = self.dev_pwd_edit.text()
+        if self.db.check_dev_password(pwd):
+            if self.dev_remember_chk.isChecked():
+                save_local_auth("dev", pwd)
+            else:
+                clear_local_auth("dev")
+            self.selected_role = "dev"
+            self.accept()
+        else:
+            self.dev_err_lbl.setText("Неверный пароль разработчика. Попробуйте ещё раз.")
+            self.dev_err_lbl.show()
+            self.dev_pwd_edit.selectAll()
+            self.dev_pwd_edit.setFocus()
 

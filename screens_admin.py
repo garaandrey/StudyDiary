@@ -54,6 +54,7 @@ from database import (
     StudyDatabase,
     get_avatars_dir,
 )
+from version import APP_VERSION
 
 LESSON_SLOTS = [s for s in DAILY_SLOTS if s["kind"] == "lesson"]
 
@@ -1235,13 +1236,23 @@ class SettingsAdminScreen(QWidget):
         self,
         db: StudyDatabase,
         on_data_changed: Callable[[], None],
+        on_force_sync: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.db = db
         self.on_data_changed = on_data_changed
+        self.on_force_sync = on_force_sync
+        self.is_dev = False
         self._avatar_selected_path = ""
         self._build_ui()
+
+    def set_dev_mode(self, is_dev: bool) -> None:
+        self.is_dev = bool(is_dev)
+        if hasattr(self, "dev_tools_card") and self.dev_tools_card is not None:
+            self.dev_tools_card.setVisible(self.is_dev)
+        if self.is_dev:
+            self._load_dev_tools_status()
 
     def _notify_changed(self) -> None:
         if self.on_data_changed:
@@ -1420,9 +1431,165 @@ class SettingsAdminScreen(QWidget):
         pwf.addWidget(change_pwd_btn, alignment=Qt.AlignmentFlag.AlignRight)
         lay.addWidget(pwd_card)
 
+        # Карточка 4: Инструменты разработчика (видна строго при is_dev=True)
+        self.dev_tools_card = self._build_dev_tools_card()
+        self.dev_tools_card.setVisible(self.is_dev)
+        lay.addWidget(self.dev_tools_card)
+
         lay.addStretch()
         scroll.setWidget(body)
         return scroll
+
+    def _build_dev_tools_card(self) -> QFrame:
+        card = QFrame()
+        card.setStyleSheet(
+            "QFrame { background: #ECFDF5; border: 1.5px solid #6EE7B7; border-radius: 16px; }"
+        )
+        dl = QVBoxLayout(card)
+        dl.setContentsMargins(18, 16, 18, 16)
+        dl.setSpacing(10)
+
+        hdr = QLabel("🛠  Инструменты разработчика")
+        hdr.setStyleSheet("font-size: 16px; font-weight: 800; color: #065F46; border: none;")
+        dl.addWidget(hdr)
+
+        status_row = QHBoxLayout()
+        self.dev_status_lbl = QLabel(f"Версия клиента: v{APP_VERSION} • Сервер: ...")
+        self.dev_status_lbl.setWordWrap(True)
+        self.dev_status_lbl.setStyleSheet("font-size: 12.5px; font-weight: 600; color: #064E3B; border: none;")
+        sync_btn = QPushButton("🔄 Полная синхронизация")
+        sync_btn.setProperty("btn", "primary")
+        sync_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        sync_btn.clicked.connect(self._dev_force_sync)
+        status_row.addWidget(self.dev_status_lbl, 1)
+        status_row.addWidget(sync_btn)
+        dl.addLayout(status_row)
+
+        coin_row = QHBoxLayout()
+        coin_row.setSpacing(8)
+        self.dev_coin_bal_lbl = QLabel("Баланс: 🪙 0")
+        self.dev_coin_bal_lbl.setStyleSheet("font-size: 13px; font-weight: 800; color: #92400E; border: none;")
+        self.dev_coin_spin = QSpinBox()
+        self.dev_coin_spin.setRange(1, 100000)
+        self.dev_coin_spin.setValue(100)
+        self.dev_coin_reason = QLineEdit()
+        self.dev_coin_reason.setPlaceholderText("Причина (необязательно)")
+        add_coin_btn = QPushButton("+ Добавить")
+        add_coin_btn.setProperty("btn", "primary")
+        add_coin_btn.clicked.connect(lambda: self._dev_adjust_coins(+self.dev_coin_spin.value()))
+        sub_coin_btn = QPushButton("− Списать")
+        sub_coin_btn.setProperty("btn", "danger")
+        sub_coin_btn.clicked.connect(lambda: self._dev_adjust_coins(-self.dev_coin_spin.value()))
+        coin_row.addWidget(self.dev_coin_bal_lbl)
+        coin_row.addWidget(self.dev_coin_spin)
+        coin_row.addWidget(self.dev_coin_reason, 1)
+        coin_row.addWidget(add_coin_btn)
+        coin_row.addWidget(sub_coin_btn)
+        dl.addLayout(coin_row)
+
+        pwd_grid = QFormLayout()
+        pwd_grid.setSpacing(8)
+        dev_pw_row = QHBoxLayout()
+        self.dev_new_pwd_edit = QLineEdit()
+        self.dev_new_pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.dev_new_pwd_edit.setPlaceholderText("Новый пароль разработчика (мин. 3 символа)")
+        dev_pw_btn = QPushButton("Сменить пароль разработчика")
+        dev_pw_btn.setProperty("btn", "secondary")
+        dev_pw_btn.clicked.connect(self._dev_change_dev_password)
+        dev_pw_row.addWidget(self.dev_new_pwd_edit, 1)
+        dev_pw_row.addWidget(dev_pw_btn)
+        pwd_grid.addRow("Пароль разработчика:", dev_pw_row)
+
+        adm_pw_row = QHBoxLayout()
+        self.dev_admin_pwd_edit = QLineEdit()
+        self.dev_admin_pwd_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.dev_admin_pwd_edit.setPlaceholderText("Новый пароль админа без ввода старого")
+        adm_pw_btn = QPushButton("Сменить пароль админа")
+        adm_pw_btn.setProperty("btn", "secondary")
+        adm_pw_btn.clicked.connect(self._dev_change_admin_password)
+        adm_pw_row.addWidget(self.dev_admin_pwd_edit, 1)
+        adm_pw_row.addWidget(adm_pw_btn)
+        pwd_grid.addRow("Пароль админа:", adm_pw_row)
+        dl.addLayout(pwd_grid)
+
+        return card
+
+    def _load_dev_tools_status(self) -> None:
+        if not self.is_dev or not hasattr(self, "dev_status_lbl"):
+            return
+        try:
+            bal = self.db.get_coin_balance()
+            self.dev_coin_bal_lbl.setText(f"Баланс: 🪙 {bal}")
+        except Exception:
+            self.dev_coin_bal_lbl.setText("Баланс: —")
+        try:
+            health = self.db.get_health()
+            srv_time = str(health.get("server_time") or "")[:19].replace("T", " ")
+            self.dev_status_lbl.setText(
+                f"Версия: v{APP_VERSION} • 🟢 Подключено ({self.db.base_url}) • Сервер: {srv_time}"
+            )
+        except Exception as exc:
+            self.dev_status_lbl.setText(
+                f"Версия: v{APP_VERSION} • 🔴 Ошибка подключения ({self.db.base_url}): {exc}"
+            )
+
+    def _dev_adjust_coins(self, delta: int) -> None:
+        if not self.is_dev:
+            return
+        reason = self.dev_coin_reason.text().strip()
+        try:
+            res = self.db.adjust_coin_balance(delta=delta, reason=reason)
+            new_bal = int(res.get("balance") or 0)
+            applied = int(res.get("delta") or 0)
+            self.dev_coin_reason.clear()
+            self._load_dev_tools_status()
+            self._notify_changed()
+            sign = "+" if applied >= 0 else ""
+            QMessageBox.information(
+                self,
+                "Баланс обновлён",
+                f"Изменение: {sign}{applied} 🪙\nНовый баланс ученика: {new_bal} 🪙",
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Ошибка", f"Не удалось изменить баланс монет:\n{exc}")
+
+    def _dev_change_dev_password(self) -> None:
+        if not self.is_dev:
+            return
+        new_p = self.dev_new_pwd_edit.text().strip()
+        if len(new_p) < 3:
+            QMessageBox.warning(self, "Ошибка", "Пароль разработчика должен содержать минимум 3 символа.")
+            return
+        try:
+            self.db.set_dev_password(new_p)
+            self.dev_new_pwd_edit.clear()
+            QMessageBox.information(self, "Готово", "Пароль разработчика успешно изменён.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Ошибка", f"Не удалось сменить пароль разработчика:\n{exc}")
+
+    def _dev_change_admin_password(self) -> None:
+        if not self.is_dev:
+            return
+        new_p = self.dev_admin_pwd_edit.text().strip()
+        if len(new_p) < 3:
+            QMessageBox.warning(self, "Ошибка", "Пароль администратора должен содержать минимум 3 символа.")
+            return
+        try:
+            self.db.set_admin_password(new_p)
+            self.dev_admin_pwd_edit.clear()
+            QMessageBox.information(self, "Готово", "Пароль администратора успешно изменён.")
+        except Exception as exc:
+            QMessageBox.warning(self, "Ошибка", f"Не удалось сменить пароль администратора:\n{exc}")
+
+    def _dev_force_sync(self) -> None:
+        if not self.is_dev:
+            return
+        self._load_dev_tools_status()
+        if self.on_force_sync is not None:
+            self.on_force_sync()
+        else:
+            self.refresh()
+            self._notify_changed()
 
     def _load_general_settings(self) -> None:
         profile = self.db.get_profile()
@@ -1442,6 +1609,8 @@ class SettingsAdminScreen(QWidget):
         self.sound_chk.setChecked(self.db.get_setting("sound_enabled", "1") == "1")
         self.ask_role_chk.setChecked(self.db.get_setting("ask_role_on_startup", "1") == "1")
         self.threshold_spin.setValue(self.db.get_review_threshold())
+        if self.is_dev:
+            self._load_dev_tools_status()
 
     def _pick_avatar(self) -> None:
         path, _ = QFileDialog.getOpenFileName(

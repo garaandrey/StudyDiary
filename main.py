@@ -241,7 +241,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.db = db
         self.app_icon = app_icon
-        self.user_role: str = "admin" if initial_role == "admin" else "student"
+        self.user_role: str = initial_role if initial_role in ("admin", "dev") else "student"
         self.sidebar_collapsed = False
         self.current_page = "home"
         self._fired_notifications: set[str] = set()
@@ -262,6 +262,7 @@ class MainWindow(QMainWindow):
             parent_window=self,
             db=self.db,
             is_admin=self.is_admin,
+            is_dev=self.is_dev,
             on_new_remote_message=self._on_new_chat_message,
         )
         self.apply_role(self.user_role, notify=False)
@@ -277,8 +278,12 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(800, self._start_update_check)
 
     @property
+    def is_dev(self) -> bool:
+        return self.user_role == "dev"
+
+    @property
     def is_admin(self) -> bool:
-        return self.user_role == "admin"
+        return self.user_role in ("admin", "dev")
 
     def _setup_tray(self) -> None:
         if QSystemTrayIcon.isSystemTrayAvailable():
@@ -390,11 +395,11 @@ class MainWindow(QMainWindow):
         ab_lay = QHBoxLayout(self.admin_banner)
         ab_lay.setContentsMargins(18, 7, 18, 7)
         ab_lay.setSpacing(10)
-        ab_lbl = QLabel(
+        self.admin_banner_lbl = QLabel(
             "🛡  Режим администратора — доступно добавление и редактирование заданий, "
             "комментариев, оценок админа, расписания и выдача купонов."
         )
-        ab_lbl.setStyleSheet("color: #E0E7FF; font-size: 12px; font-weight: 700;")
+        self.admin_banner_lbl.setStyleSheet("color: #E0E7FF; font-size: 12px; font-weight: 700;")
         ab_panel_btn = QPushButton("⚙ Панель управления")
         ab_panel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         ab_panel_btn.setStyleSheet(
@@ -414,7 +419,7 @@ class MainWindow(QMainWindow):
         )
         ab_exit_btn.clicked.connect(lambda: self.apply_role("student", notify=True))
 
-        ab_lay.addWidget(ab_lbl, 1)
+        ab_lay.addWidget(self.admin_banner_lbl, 1)
         ab_lay.addWidget(ab_panel_btn)
         ab_lay.addWidget(ab_exit_btn)
         self.admin_banner.hide()
@@ -505,7 +510,11 @@ class MainWindow(QMainWindow):
         self.progress_screen = ProgressScreen(self.db)
         self.achievements_screen = AchievementsScreen(self.db, self.refresh_all_screens)
         self.shop_screen = ShopScreen(self.db, self.refresh_all_screens)
-        self.settings_screen = SettingsAdminScreen(self.db, self.on_admin_data_changed)
+        self.settings_screen = SettingsAdminScreen(
+            self.db,
+            self.on_admin_data_changed,
+            on_force_sync=self.force_full_sync,
+        )
 
         self.screens: dict[str, QWidget] = {
             "home": self.home_screen,
@@ -544,36 +553,50 @@ class MainWindow(QMainWindow):
             self.sidebar_footer.show()
 
     def apply_role(self, role: str, notify: bool = False) -> None:
-        """Переключает активный режим доступа (student / admin) и обновляет весь интерфейс."""
-        self.user_role = "admin" if role == "admin" else "student"
+        """Переключает активный режим доступа (student / admin / dev) и обновляет весь интерфейс."""
+        self.user_role = role if role in ("admin", "dev") else "student"
         admin_on = self.is_admin
+        dev_on = self.is_dev
 
-        self.setWindowTitle(
-            "Дневник самообучающегося — 7 класс [Администратор]"
-            if admin_on
-            else "Дневник самообучающегося — 7 класс [Ученик]"
-        )
+        if dev_on:
+            self.setWindowTitle("Дневник самообучающегося — 7 класс [Разработчик]")
+        elif admin_on:
+            self.setWindowTitle("Дневник самообучающегося — 7 класс [Администратор]")
+        else:
+            self.setWindowTitle("Дневник самообучающегося — 7 класс [Ученик]")
 
         self.settings_btn.setVisible(admin_on)
         self.admin_banner.setVisible(admin_on)
-
-        if admin_on:
+        if dev_on:
+            self.admin_banner_lbl.setText(
+                "🛠  Режим разработчика — полная свобода администратора + инструменты разработчика."
+            )
+            self.role_btn.setText("🛠  Разработчик")
+            self.role_btn.setProperty("rolepill", "admin")
+            self.role_btn.setToolTip("Вы в режиме Разработчика. Нажмите, чтобы перейти в режим Ученика.")
+        elif admin_on:
+            self.admin_banner_lbl.setText(
+                "🛡  Режим администратора — доступно добавление и редактирование заданий, "
+                "комментариев, оценок админа, расписания и выдача купонов."
+            )
             self.role_btn.setText("🛡  Админ")
             self.role_btn.setProperty("rolepill", "admin")
             self.role_btn.setToolTip("Вы в режиме Администратора. Нажмите, чтобы перейти в режим Ученика.")
         else:
             self.role_btn.setText("🎓  Ученик")
             self.role_btn.setProperty("rolepill", "student")
-            self.role_btn.setToolTip("Вы в режиме Ученика. Нажмите, чтобы войти как Администратор (по паролю).")
+            self.role_btn.setToolTip("Вы в режиме Ученика. Нажмите, чтобы войти как Администратор или Разработчик.")
         self.role_btn.style().unpolish(self.role_btn)
         self.role_btn.style().polish(self.role_btn)
 
         for widget in self.screens.values():
             if hasattr(widget, "set_admin_mode"):
                 widget.set_admin_mode(admin_on)
+            if hasattr(widget, "set_dev_mode"):
+                widget.set_dev_mode(dev_on)
 
         if hasattr(self, "chat_overlay") and self.chat_overlay is not None:
-            self.chat_overlay.set_admin_mode(admin_on)
+            self.chat_overlay.set_admin_mode(admin_on, is_dev=dev_on)
             self.chat_overlay.poll_messages(notify=False)
 
         if not admin_on and self.current_page == "settings":
@@ -582,7 +605,12 @@ class MainWindow(QMainWindow):
             self.refresh_all_screens()
 
         if notify and hasattr(self, "toast") and self.toast is not None:
-            if admin_on:
+            if dev_on:
+                self.toast.show_message(
+                    "🛠 Режим разработчика",
+                    "Открыт полный доступ администратора и панель инструментов разработчика.",
+                )
+            elif admin_on:
                 self.toast.show_message(
                     "🛡 Режим администратора",
                     "Доступно добавление и редактирование заданий, оценок, комментариев и настроек.",
@@ -599,7 +627,7 @@ class MainWindow(QMainWindow):
         else:
             dlg = PasswordDialog(self.db, self)
             if dlg.exec() == QDialog.DialogCode.Accepted:
-                self.apply_role("admin", notify=True)
+                self.apply_role(dlg.authenticated_role, notify=True)
 
     def navigate_to(self, page_key: str) -> None:
         if page_key not in self.screens:
@@ -668,9 +696,23 @@ class MainWindow(QMainWindow):
             dlg = PasswordDialog(self.db, self)
             if dlg.exec() != QDialog.DialogCode.Accepted:
                 return
-            self.apply_role("admin", notify=False)
+            self.apply_role(dlg.authenticated_role, notify=False)
         if self.current_page != "settings":
             self.navigate_to("settings")
+
+    def force_full_sync(self) -> None:
+        """Принудительная полная синхронизация всех экранов, фона, баланса и чата с сервером."""
+        try:
+            self._apply_custom_background()
+            self.refresh_all_screens()
+            if hasattr(self, "chat_overlay") and self.chat_overlay is not None:
+                self.chat_overlay.poll_messages(notify=False)
+            self.toast.show_message(
+                "🔄 Синхронизация выполнена",
+                "Все данные, расписание, монеты и чат обновлены с сервера.",
+            )
+        except Exception as exc:
+            self.toast.show_message("Ошибка синхронизации", str(exc), duration_ms=5000)
 
     def handle_open_schedule_editor(self) -> None:
         if not self.is_admin:
@@ -884,7 +926,7 @@ class MainWindow(QMainWindow):
 
         s_role = str(msg.get("sender_role") or "student")
         sender_name = str(msg.get("sender_name") or "").strip() or (
-            "Мама" if s_role == "mom" else ("Папа" if s_role == "dad" else "Ученик")
+            "Мама" if s_role == "mom" else ("Папа" if s_role == "dad" else ("Разработчик" if s_role == "dev" else "Ученик"))
         )
         text = str(msg.get("text") or "").strip()
         has_img = bool(msg.get("image_filename"))

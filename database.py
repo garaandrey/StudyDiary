@@ -291,6 +291,80 @@ def get_chat_media_dir() -> Path:
     return chat_dir
 
 
+def get_saved_auth_path() -> Path:
+    """Путь к локальному файлу сохранённых паролей (НЕ синхронизируется с сервером)."""
+    return get_local_data_dir() / "saved_auth.json"
+
+
+def load_saved_auth() -> dict[str, Any]:
+    """Читает локально сохранённые пароли (admin/dev) из local_data/saved_auth.json."""
+    auth_file = get_saved_auth_path()
+    if not auth_file.is_file():
+        return {}
+    try:
+        raw = json.loads(auth_file.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_local_auth(role: str, password: str) -> None:
+    """Сохраняет пароль выбранной роли строго локально в local_data/saved_auth.json."""
+    clean_role = "dev" if role == "dev" else "admin"
+    data = load_saved_auth()
+    data[clean_role] = str(password or "")
+    data["last_role"] = clean_role
+    auth_file = get_saved_auth_path()
+    auth_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = auth_file.parent / f".{auth_file.name}.{secrets.token_hex(4)}.tmp"
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, auth_file)
+    except OSError:
+        pass
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def clear_local_auth(role: Optional[str] = None) -> None:
+    """Удаляет локально сохранённый пароль для указанной роли (или для всех ролей)."""
+    auth_file = get_saved_auth_path()
+    if role is None:
+        try:
+            auth_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    clean_role = "dev" if role == "dev" else "admin"
+    data = load_saved_auth()
+    data.pop(clean_role, None)
+    if data.get("last_role") == clean_role:
+        data.pop("last_role", None)
+    remaining = {k: v for k, v in data.items() if k in ("admin", "dev") and v}
+    if not remaining:
+        try:
+            auth_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    tmp = auth_file.parent / f".{auth_file.name}.{secrets.token_hex(4)}.tmp"
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, auth_file)
+    except OSError:
+        pass
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 AVATARS_DIR = get_avatars_dir()
 BACKGROUNDS_DIR = get_backgrounds_dir()
 CHAT_MEDIA_DIR = get_chat_media_dir()
@@ -965,6 +1039,30 @@ class StudyDatabase:
         """Псевдоним для совместимости с PasswordDialog."""
         return self.check_admin_password(password)
 
+    def check_dev_password(self, password: str) -> bool:
+        """Проверяет отдельный пароль разработчика через сервер (или локальный DEV_PASSWORD при 404)."""
+        data = self._request(
+            "POST",
+            "/api/auth/verify-dev",
+            json_body={"password": password},
+            allow_404=True,
+        )
+        if data is not None:
+            return bool(data.get("valid", False))
+        # Резерв, если клиент обновлён раньше перезапуска сервера
+        env_dev = os.environ.get("DEV_PASSWORD", "").strip()
+        if not env_dev:
+            app_env = get_app_base_dir() / ".env"
+            env_dev = _parse_env_file(app_env).get("DEV_PASSWORD", "").strip()
+        expected = env_dev or "dev1234"
+        return secrets.compare_digest(str(password or ""), expected)
+
+    def set_dev_password(self, new_password: str) -> None:
+        self._request("PUT", "/api/auth/dev-password", json_body={"new_password": new_password})
+
+    def get_health(self) -> dict[str, Any]:
+        return dict(self._request("GET", "/api/health") or {})
+
     def complete_onboarding(
         self,
         nickname: str,
@@ -1346,6 +1444,16 @@ class StudyDatabase:
     def get_coin_balance(self) -> int:
         data = self._request("GET", "/api/coins/balance")
         return int(data.get("balance", 0))
+
+    def adjust_coin_balance(self, delta: int, reason: str = "") -> dict[str, Any]:
+        return dict(
+            self._request(
+                "POST",
+                "/api/coins/adjust",
+                json_body={"delta": int(delta), "reason": str(reason or "")},
+            )
+            or {}
+        )
 
     def get_coin_transactions(self, limit: int = 80) -> list[dict[str, Any]]:
         return list(self._request("GET", "/api/coins/transactions", params={"limit": int(limit)}) or [])

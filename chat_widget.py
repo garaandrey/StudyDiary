@@ -314,14 +314,16 @@ class FamilyChatPanel(QFrame):
         self,
         db: StudyDatabase,
         is_admin: bool = False,
+        is_dev: bool = False,
         on_unread_changed: Optional[Callable[[int], None]] = None,
         on_new_remote_message: Optional[Callable[[dict[str, Any]], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.db = db
-        self._is_admin = bool(is_admin)
-        self._parent_identity = "dad"  # 'dad' | 'mom'
+        self._is_admin = bool(is_admin or is_dev)
+        self._is_dev = bool(is_dev)
+        self._parent_identity = "dev" if self._is_dev else "dad"  # 'dad' | 'mom' | 'dev'
         self._on_unread_changed = on_unread_changed
         self._on_new_remote_message = on_new_remote_message
 
@@ -445,9 +447,15 @@ class FamilyChatPanel(QFrame):
         self.mom_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.mom_btn.clicked.connect(lambda: self._set_parent_identity("mom"))
 
+        self.dev_btn = QPushButton("🛠  Разработчик")
+        self.dev_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dev_btn.clicked.connect(lambda: self._set_parent_identity("dev"))
+        self.dev_btn.setVisible(self._is_dev)
+
         pb_lay.addWidget(pb_lbl)
         pb_lay.addWidget(self.dad_btn)
         pb_lay.addWidget(self.mom_btn)
+        pb_lay.addWidget(self.dev_btn)
         pb_lay.addStretch()
         root.addWidget(self.parent_bar)
 
@@ -542,11 +550,22 @@ class FamilyChatPanel(QFrame):
         root.addWidget(input_bar)
 
         self._update_parent_buttons_style()
-    def set_admin_mode(self, is_admin: bool) -> None:
-        changed = self._is_admin != bool(is_admin)
-        self._is_admin = bool(is_admin)
+    def set_admin_mode(self, is_admin: bool, is_dev: bool = False) -> None:
+        new_dev = bool(is_dev)
+        new_admin = bool(is_admin or new_dev)
+        changed = (self._is_admin != new_admin) or (self._is_dev != new_dev)
+        self._is_admin = new_admin
+        self._is_dev = new_dev
         self.parent_bar.setVisible(self._is_admin)
-        if self._is_admin:
+        self.dev_btn.setVisible(self._is_dev)
+        if self._is_dev and self._parent_identity not in ("dev", "dad", "mom"):
+            self._parent_identity = "dev"
+        elif not self._is_dev and self._parent_identity == "dev":
+            self._parent_identity = "dad"
+        self._update_parent_buttons_style()
+        if self._is_dev:
+            self.sub_lbl.setText("Режим разработчика • Папа / Мама / Разработчик")
+        elif self._is_admin:
             self.sub_lbl.setText("Режим родителя • выберите Папа / Мама")
         else:
             self.sub_lbl.setText("Чат с родителями • Ctrl+V для скриншота")
@@ -558,7 +577,12 @@ class FamilyChatPanel(QFrame):
                 self.refresh_messages(mark_read=True)
 
     def _set_parent_identity(self, identity: str) -> None:
-        self._parent_identity = "mom" if identity == "mom" else "dad"
+        if identity == "mom":
+            self._parent_identity = "mom"
+        elif identity == "dev" and self._is_dev:
+            self._parent_identity = "dev"
+        else:
+            self._parent_identity = "dad"
         self._update_parent_buttons_style()
         other_msgs = [m for m in self._messages if self._is_message_from_other_side(m)]
         self._last_seen_other_id = int(other_msgs[-1]["id"]) if other_msgs else 0
@@ -599,6 +623,7 @@ class FamilyChatPanel(QFrame):
         )
         self.dad_btn.setStyleSheet(active_css if self._parent_identity == "dad" else inactive_css)
         self.mom_btn.setStyleSheet(active_css if self._parent_identity == "mom" else inactive_css)
+        self.dev_btn.setStyleSheet(active_css if self._parent_identity == "dev" else inactive_css)
 
     def toggle_panel(self) -> None:
         if self.isVisible():
@@ -786,6 +811,8 @@ class FamilyChatPanel(QFrame):
                 sender_name = "Папа"
             elif sender_role == "mom":
                 sender_name = "Мама"
+            elif sender_role == "dev":
+                sender_name = "Разработчик"
 
             self.db.send_chat_message(
                 sender_role=sender_role,
@@ -847,7 +874,7 @@ class FamilyChatPanel(QFrame):
         row_lay.setSpacing(0)
 
         s_role = str(msg.get("sender_role") or "student")
-        is_own = (s_role in ("mom", "dad")) if self._is_admin else (s_role == "student")
+        is_own = (s_role in ("mom", "dad", "dev")) if self._is_admin else (s_role == "student")
 
         bubble = QFrame()
         bubble.setMaximumWidth(315)
@@ -865,10 +892,10 @@ class FamilyChatPanel(QFrame):
         b_lay.setContentsMargins(11, 8, 11, 8)
         b_lay.setSpacing(5)
 
-        role_icon = {"student": "🎓", "mom": "👩", "dad": "👨"}.get(s_role, "💬")
-        role_color = {"student": "#6229EE", "mom": "#DB2777", "dad": "#0284C7"}.get(s_role, "#475569")
+        role_icon = {"student": "🎓", "mom": "👩", "dad": "👨", "dev": "🛠"}.get(s_role, "💬")
+        role_color = {"student": "#6229EE", "mom": "#DB2777", "dad": "#0284C7", "dev": "#059669"}.get(s_role, "#475569")
         sender_name = str(msg.get("sender_name") or "").strip() or (
-            "Мама" if s_role == "mom" else ("Папа" if s_role == "dad" else "Ученик")
+            "Мама" if s_role == "mom" else ("Папа" if s_role == "dad" else ("Разработчик" if s_role == "dev" else "Ученик"))
         )
 
         meta_row = QHBoxLayout()
@@ -949,12 +976,14 @@ class FamilyChatOverlay:
         parent_window: QWidget,
         db: StudyDatabase,
         is_admin: bool = False,
+        is_dev: bool = False,
         on_new_remote_message: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> None:
         self.button = FloatingChatButton(parent_window)
         self.panel = FamilyChatPanel(
             db=db,
             is_admin=is_admin,
+            is_dev=is_dev,
             on_unread_changed=self.button.set_unread_count,
             on_new_remote_message=on_new_remote_message,
             parent=parent_window,
@@ -963,8 +992,8 @@ class FamilyChatOverlay:
         self.reposition()
         self.button.show()
 
-    def set_admin_mode(self, is_admin: bool) -> None:
-        self.panel.set_admin_mode(is_admin)
+    def set_admin_mode(self, is_admin: bool, is_dev: bool = False) -> None:
+        self.panel.set_admin_mode(is_admin, is_dev=is_dev)
 
     def poll_messages(self, notify: bool = True) -> None:
         self.panel.poll_messages(notify=notify)

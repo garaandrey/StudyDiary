@@ -199,6 +199,11 @@ class ShopBuyPayload(BaseModel):
     item_id: str
 
 
+class CoinsAdjustPayload(BaseModel):
+    delta: int
+    reason: str = ""
+
+
 class PurchaseStatusPayload(BaseModel):
     status: str
 
@@ -628,6 +633,21 @@ def create_app(
         db: server_db.StudyDatabase = Depends(get_db),
     ) -> Dict[str, bool]:
         db.set_admin_password(payload.new_password)
+        return {"ok": True}
+
+    @router.post("/auth/verify-dev")
+    def verify_dev_password(
+        payload: PasswordVerifyPayload,
+        db: server_db.StudyDatabase = Depends(get_db),
+    ) -> Dict[str, bool]:
+        return {"valid": db.check_dev_password(payload.password)}
+
+    @router.put("/auth/dev-password")
+    def change_dev_password(
+        payload: PasswordChangePayload,
+        db: server_db.StudyDatabase = Depends(get_db),
+    ) -> Dict[str, bool]:
+        db.set_dev_password(payload.new_password)
         return {"ok": True}
 
     @router.post("/onboarding/complete")
@@ -1154,6 +1174,13 @@ def create_app(
     @router.get("/coins/balance")
     def get_coin_balance(db: server_db.StudyDatabase = Depends(get_db)) -> Dict[str, int]:
         return {"balance": db.get_coin_balance()}
+
+    @router.post("/coins/adjust")
+    def adjust_coin_balance(
+        payload: CoinsAdjustPayload,
+        db: server_db.StudyDatabase = Depends(get_db),
+    ) -> Dict[str, Any]:
+        return db.adjust_coin_balance(delta=payload.delta, reason=payload.reason)
 
     @router.get("/coins/transactions")
     def get_coin_transactions(

@@ -1079,12 +1079,40 @@ class StudyDatabase:
         h = self.get_setting("admin_password_hash")
         s = self.get_setting("admin_password_salt")
         if not h or not s:
-            return password == "1234"
+            env_admin = os.environ.get("ADMIN_PASSWORD", "").strip()
+            expected = env_admin or "1234"
+            return secrets.compare_digest(str(password or ""), expected)
         return verify_password(password, h, s)
 
     def verify_password(self, password: str) -> bool:
         """Псевдоним для совместимости с PasswordDialog."""
         return self.check_admin_password(password)
+
+    def check_dev_password(self, password: str) -> bool:
+        """Проверяет отдельный пароль разработчика (БД app_settings -> DEV_PASSWORD из .env)."""
+        pwd = str(password or "")
+        if not pwd:
+            return False
+        h = self.get_setting("dev_password_hash")
+        s = self.get_setting("dev_password_salt")
+        if h and s:
+            return verify_password(pwd, h, s)
+        plain_db = self.get_setting("dev_password", "").strip()
+        if plain_db:
+            return secrets.compare_digest(pwd, plain_db)
+        env_dev = os.environ.get("DEV_PASSWORD", "").strip()
+        expected = env_dev or "dev1234"
+        return secrets.compare_digest(pwd, expected)
+
+    def set_dev_password(self, new_password: str) -> None:
+        """Сохраняет хэш нового пароля разработчика в app_settings."""
+        clean = str(new_password or "").strip()
+        if len(clean) < 3:
+            raise ValueError("Пароль разработчика должен содержать минимум 3 символа.")
+        h, s = hash_password(clean)
+        self.set_setting("dev_password_hash", h)
+        self.set_setting("dev_password_salt", s)
+        self.set_setting("dev_password", "")
 
     def complete_onboarding(
         self,
@@ -2511,6 +2539,31 @@ class StudyDatabase:
         row = self.conn.execute("SELECT coins FROM user_profile WHERE id = 1").fetchone()
         return int(row["coins"] or 0) if row else 0
 
+    def adjust_coin_balance(self, delta: int, reason: str = "") -> dict[str, Any]:
+        """Прямое изменение баланса монет (начисление или списание) из инструментов разработчика."""
+        step = int(delta or 0)
+        if step == 0:
+            bal = self.get_coin_balance()
+            return {"ok": True, "old_balance": bal, "balance": bal, "delta": 0}
+        old_bal = self.get_coin_balance()
+        new_bal = max(0, old_bal + step)
+        applied = new_bal - old_bal
+        desc = str(reason or "").strip() or (
+            "Начисление разработчиком" if applied > 0 else "Списание разработчиком"
+        )
+        now_str = self.get_now().strftime("%Y-%m-%d %H:%M")
+        cur = self.conn.cursor()
+        cur.execute("UPDATE user_profile SET coins = ? WHERE id = 1", (new_bal,))
+        cur.execute(
+            """
+            INSERT INTO coin_transactions (created_at, amount, source, description)
+            VALUES (?, ?, 'dev', ?)
+            """,
+            (now_str, applied, desc[:200]),
+        )
+        self.conn.commit()
+        return {"ok": True, "old_balance": old_bal, "balance": new_bal, "delta": applied}
+
     def get_coin_transactions(self, limit: int = 80) -> list[dict[str, Any]]:
         rows = self.conn.execute(
             "SELECT * FROM coin_transactions ORDER BY id DESC LIMIT ?",
@@ -3047,7 +3100,7 @@ class StudyDatabase:
     @staticmethod
     def _normalize_chat_reader_role(role: Optional[str]) -> str:
         raw = str(role or "student").strip().lower()
-        if raw in ("parents", "parent", "admin", "mom", "dad"):
+        if raw in ("parents", "parent", "admin", "dev", "mom", "dad"):
             return "parents"
         return "student"
 
@@ -3058,6 +3111,8 @@ class StudyDatabase:
             return "mom"
         if raw in ("dad", "papa", "папа"):
             return "dad"
+        if raw in ("dev", "developer", "разработчик"):
+            return "dev"
         return "student"
 
     def get_chat_messages(self, role: str = "student", limit: int = 100) -> dict[str, Any]:
@@ -3114,6 +3169,8 @@ class StudyDatabase:
                 clean_name = "Мама"
             elif s_role == "dad":
                 clean_name = "Папа"
+            elif s_role == "dev":
+                clean_name = "Разработчик"
             else:
                 prof = self.conn.execute("SELECT nickname FROM user_profile WHERE id = 1").fetchone()
                 clean_name = (prof["nickname"].strip() if prof and prof["nickname"] else "") or "Ученик"
@@ -3121,7 +3178,7 @@ class StudyDatabase:
             clean_name = clean_name[:64]
 
         is_read_student = 1 if s_role == "student" else 0
-        is_read_parents = 1 if s_role in ("mom", "dad") else 0
+        is_read_parents = 1 if s_role in ("mom", "dad", "dev") else 0
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         cur = self.conn.cursor()
