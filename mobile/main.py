@@ -15,6 +15,13 @@ from typing import Optional
 
 import flet as ft
 
+try:
+    import flet_audio as fta
+
+    _AudioControl = fta.Audio
+except Exception:
+    _AudioControl = getattr(ft, "Audio", None)
+
 from api_client import ApiError, DiaryApiClient
 from theme import COLORS, ROLE_META, role_label
 from updater import check_and_prompt_update
@@ -63,11 +70,20 @@ class StudyDiaryMobileApp:
             on_balance_changed=self._set_coin_badge,
             notify=self._notify,
         )
+        self.chat_audio = None
+        if _AudioControl is not None:
+            try:
+                self.chat_audio = _AudioControl(src="icq_uhoh.wav", autoplay=False)
+                self.page.overlay.append(self.chat_audio)
+            except Exception:
+                self.chat_audio = None
+
         self.chat_tab = ChatTab(
             page=self.page,
             get_client=lambda: self.client,
             get_role=lambda: self.role,
             on_unread_changed=self._set_unread_badge,
+            on_new_incoming_message=self._play_chat_sound,
             notify=self._notify,
         )
         self.shop_tab = ShopTab(
@@ -131,6 +147,14 @@ class StudyDiaryMobileApp:
         self.coin_pill.content = ft.Text(f"🪙 {balance}", size=12.5, weight=ft.FontWeight.BOLD, color=COLORS["gold_fg"])
         try:
             self.page.update()
+        except Exception:
+            pass
+
+    def _play_chat_sound(self) -> None:
+        if self.chat_audio is None:
+            return
+        try:
+            self.chat_audio.play()
         except Exception:
             pass
 
@@ -410,4 +434,4 @@ async def main(page: ft.Page) -> None:
 
 
 if __name__ == "__main__":
-    ft.app(target=main)
+    ft.app(target=main, assets_dir="assets")

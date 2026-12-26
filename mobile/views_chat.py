@@ -73,17 +73,21 @@ class ChatTab:
         get_role: Callable[[], str],
         on_unread_changed: Callable[[int], None],
         notify: Callable[[str, str], None],
+        on_new_incoming_message: Optional[Callable[[], None]] = None,
     ) -> None:
         self.page = page
         self._get_client = get_client
         self._get_role = get_role
         self._on_unread_changed = on_unread_changed
+        self._on_new_incoming_message = on_new_incoming_message
         self._notify = notify
 
         self._messages: list[dict[str, Any]] = []
         self._last_sig: tuple[int, int, int] = (-1, -1, -1)
         self._last_seen_chat_id: Optional[int] = None
         self._seen_loaded: bool = False
+        self._poll_initialized: bool = False
+        self._notified_max_id: Optional[int] = None
         self._pending_file_path: Optional[str] = None
         self._pending_file_name: str = ""
         self._is_active: bool = False
@@ -222,6 +226,8 @@ class ChatTab:
     def reset_state(self, clear_seen: bool = False) -> None:
         self._last_sig = (-1, -1, -1)
         self._messages = []
+        self._poll_initialized = False
+        self._notified_max_id = None
         if clear_seen:
             self._last_seen_chat_id = None
             self._seen_loaded = False
@@ -369,6 +375,30 @@ class ChatTab:
         self._messages = msgs
         max_id = max((int(m.get("id") or 0) for m in msgs), default=0)
         last_seen = await self._ensure_last_seen_loaded(max_id)
+        cur_role = str(self._get_role() or "student")
+
+        # Оригинальный звук ICQ «Uh-oh!»: только при новых входящих от других ролей
+        # при фоновом опросе (не при самой первой загрузке истории при запуске)
+        if not self._poll_initialized:
+            self._poll_initialized = True
+            self._notified_max_id = max(max_id, last_seen)
+        else:
+            sound_threshold = max(last_seen, int(self._notified_max_id or 0))
+            new_incoming = [
+                m
+                for m in msgs
+                if int(m.get("id") or 0) > sound_threshold
+                and str(m.get("sender_role") or "student") != cur_role
+            ]
+            if new_incoming:
+                self._notified_max_id = max(int(m.get("id") or 0) for m in new_incoming)
+                if self._on_new_incoming_message is not None:
+                    try:
+                        self._on_new_incoming_message()
+                    except Exception:
+                        pass
+            elif max_id > int(self._notified_max_id or 0):
+                self._notified_max_id = max_id
 
         if self._is_active:
             await self._save_last_seen_id(max_id)
@@ -379,7 +409,6 @@ class ChatTab:
                     pass
             self._on_unread_changed(0)
         else:
-            cur_role = str(self._get_role() or "student")
             unread = sum(
                 1
                 for m in msgs
