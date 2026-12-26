@@ -391,7 +391,7 @@ class ChatTab:
                 and str(m.get("sender_role") or "student") != cur_role
             ]
             if new_incoming:
-                self._notified_max_id = max(int(m.get("id") or 0) for m in new_incoming)
+                self._notified_max_id = max(max_id, int(self._notified_max_id or 0))
                 if self._on_new_incoming_message is not None:
                     try:
                         self._on_new_incoming_message()

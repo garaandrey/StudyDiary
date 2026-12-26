@@ -11,6 +11,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+from pathlib import Path
 from typing import Optional
 
 import flet as ft
@@ -35,6 +37,17 @@ STORAGE_API_KEY = "diary_api_key"
 STORAGE_ROLE = "diary_role"
 STORAGE_LAST_SEEN_CHAT_ID = "last_seen_chat_id"
 CHAT_POLL_SECONDS = 4.0
+
+
+def _load_chat_sound_b64() -> Optional[str]:
+    """Читает assets/icq_uhoh.wav в base64 для надёжного воспроизведения в Android APK."""
+    wav_path = Path(__file__).parent / "assets" / "icq_uhoh.wav"
+    try:
+        if wav_path.is_file():
+            return base64.b64encode(wav_path.read_bytes()).decode("ascii")
+    except Exception:
+        pass
+    return None
 
 
 class StudyDiaryMobileApp:
@@ -70,17 +83,8 @@ class StudyDiaryMobileApp:
             on_balance_changed=self._set_coin_badge,
             notify=self._notify,
         )
+        self._chat_sound_b64: Optional[str] = _load_chat_sound_b64()
         self.chat_audio = None
-        if _AudioControl is not None:
-            try:
-                self.chat_audio = _AudioControl(
-                    src="icq_uhoh.wav",
-                    autoplay=False,
-                    on_state_changed=self._on_chat_audio_state_changed,
-                )
-                self.page.overlay.append(self.chat_audio)
-            except Exception:
-                self.chat_audio = None
 
         self.chat_tab = ChatTab(
             page=self.page,
@@ -154,20 +158,50 @@ class StudyDiaryMobileApp:
         except Exception:
             pass
 
+    def _ensure_chat_audio(self) -> None:
+        if _AudioControl is None:
+            return
+        if self.chat_audio is not None:
+            if self.chat_audio not in self.page.overlay:
+                self.page.overlay.append(self.chat_audio)
+                try:
+                    self.page.update()
+                except Exception:
+                    pass
+            return
+        try:
+            if self._chat_sound_b64:
+                self.chat_audio = _AudioControl(
+                    src_base64=self._chat_sound_b64,
+                    autoplay=False,
+                    on_state_changed=self._on_chat_audio_state_changed,
+                )
+            else:
+                self.chat_audio = _AudioControl(
+                    src="icq_uhoh.wav",
+                    autoplay=False,
+                    on_state_changed=self._on_chat_audio_state_changed,
+                )
+            self.page.overlay.append(self.chat_audio)
+            self.page.update()
+        except Exception:
+            self.chat_audio = None
+
     def _on_chat_audio_state_changed(self, e) -> None:
         if self.chat_audio is None:
             return
         if getattr(e, "data", None) == "completed":
             try:
-                self.chat_audio.seek(0)
+                self.chat_audio.release()
             except Exception:
                 pass
 
     def _play_chat_sound(self) -> None:
+        self._ensure_chat_audio()
         if self.chat_audio is None:
             return
         try:
-            self.chat_audio.seek(0)
+            self.chat_audio.release()
         except Exception:
             pass
         try:
@@ -369,6 +403,7 @@ class StudyDiaryMobileApp:
         ]
 
         await self._on_nav_change(self.current_tab)
+        self._ensure_chat_audio()
         await self._refresh_coin_badge()
         if not self._poll_running:
             self._poll_running = True
