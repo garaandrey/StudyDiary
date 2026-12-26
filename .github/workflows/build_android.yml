@@ -145,14 +145,29 @@ jobs:
           raw_b64 = os.environ.get("ANDROID_KEYSTORE_B64", "")
           cleaned = "".join(raw_b64.split())
           if cleaned:
-              ks_path = Path("/tmp/diary.keystore")
-              ks_bytes = base64.b64decode(cleaned)
-              ks_path.write_bytes(ks_bytes)
-              os.chmod(ks_path, 0o600)
-              print(f"Decoded /tmp/diary.keystore ({len(ks_bytes)} bytes)")
+              p12_path = Path("/tmp/diary_in.p12")
+              p12_bytes = base64.b64decode(cleaned)
+              p12_path.write_bytes(p12_bytes)
+              os.chmod(p12_path, 0o600)
+              print(f"Decoded /tmp/diary_in.p12 ({len(p12_bytes)} bytes)")
           else:
               print("ANDROID_KEYSTORE_B64 secret is not set — building with default Flet signing.")
           PY
+          if [ -f /tmp/diary_in.p12 ]; then
+            rm -f /tmp/diary.keystore
+            keytool -importkeystore \
+              -srckeystore /tmp/diary_in.p12 \
+              -srcstoretype PKCS12 \
+              -srcstorepass diary123456 \
+              -destkeystore /tmp/diary.keystore \
+              -deststoretype JKS \
+              -deststorepass diary123456 \
+              -destkeypass diary123456 \
+              -noprompt
+            chmod 600 /tmp/diary.keystore
+            rm -f /tmp/diary_in.p12
+            ls -lh /tmp/diary.keystore
+          fi
 
       - name: Build StudyDiary.apk via Flet
         working-directory: mobile
@@ -177,7 +192,7 @@ jobs:
 
       - name: Clean up Android signing keystore
         if: always()
-        run: rm -f /tmp/diary.keystore
+        run: rm -f /tmp/diary_in.p12 /tmp/diary.keystore
 
       - name: Prepare flat mobile release payload (StudyDiary.apk + mobile_version.json)
         env:
