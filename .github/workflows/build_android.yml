@@ -134,16 +134,42 @@ jobs:
           python -m pip install --upgrade pip
           pip install "flet==0.28.3"
 
+      - name: Decode Android signing keystore from secret
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "${ANDROID_KEYSTORE_B64}" ]; then
+            printf '%s' "${ANDROID_KEYSTORE_B64}" | tr -d '\r\n ' | base64 -d > /tmp/diary.keystore
+            chmod 600 /tmp/diary.keystore
+            ls -lh /tmp/diary.keystore
+          else
+            echo "ANDROID_KEYSTORE_B64 secret is not set — building with default Flet signing."
+          fi
+
       - name: Build StudyDiary.apk via Flet
         working-directory: mobile
         run: |
+          SIGNING_ARGS=()
+          if [ -f /tmp/diary.keystore ]; then
+            SIGNING_ARGS=(
+              --android-signing-key-store /tmp/diary.keystore
+              --android-signing-key-alias diary
+              --android-signing-key-store-password diary123456
+              --android-signing-key-password diary123456
+            )
+          fi
           flet build apk \
             --project diary \
             --org com.study \
             --product "Дневник" \
             --build-version "${{ steps.ver.outputs.version }}" \
-            --build-number "${{ steps.ver.outputs.build_number }}"
+            --build-number "${{ steps.ver.outputs.build_number }}" \
+            "${SIGNING_ARGS[@]}"
           ls -lh build/apk/
+
+      - name: Clean up Android signing keystore
+        if: always()
+        run: rm -f /tmp/diary.keystore
 
       - name: Prepare flat mobile release payload (StudyDiary.apk + mobile_version.json)
         env:
