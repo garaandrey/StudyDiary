@@ -26,6 +26,7 @@ from views_shop import ShopTab
 
 STORAGE_API_KEY = "diary_api_key"
 STORAGE_ROLE = "diary_role"
+STORAGE_LAST_SEEN_CHAT_ID = "last_seen_chat_id"
 CHAT_POLL_SECONDS = 4.0
 
 
@@ -86,8 +87,14 @@ class StudyDiaryMobileApp:
         )
 
         self.tab_body = ft.Container(expand=True, padding=ft.padding.all(10))
+        self.chat_badge = ft.Badge(
+            text="",
+            label_visible=False,
+            bgcolor="#EF4444",
+            text_color="#FFFFFF",
+        )
         self.chat_dest = ft.NavigationBarDestination(
-            icon=ft.Icons.CHAT_BUBBLE_OUTLINE,
+            icon=ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE, badge=self.chat_badge),
             selected_icon=ft.Icons.CHAT_BUBBLE,
             label="Чат",
         )
@@ -129,7 +136,12 @@ class StudyDiaryMobileApp:
 
     def _set_unread_badge(self, count: int) -> None:
         self._unread_count = max(0, int(count or 0))
-        self.chat_dest.label = f"Чат ({self._unread_count})" if self._unread_count > 0 else "Чат"
+        if self._unread_count > 0 and self.current_tab != 1:
+            self.chat_badge.text = str(self._unread_count)
+            self.chat_badge.label_visible = True
+        else:
+            self.chat_badge.text = ""
+            self.chat_badge.label_visible = False
         try:
             self.page.update()
         except Exception:
@@ -341,6 +353,7 @@ class StudyDiaryMobileApp:
             self.tab_body.content = self.plan_tab.root
         elif index == 1:
             self.tab_body.content = self.chat_tab.root
+            self._set_unread_badge(0)
         elif index == 2:
             self.tab_body.content = self.shop_tab.root
         else:
@@ -383,8 +396,10 @@ class StudyDiaryMobileApp:
         if self.client is not None:
             await self.client.close()
             self.client = None
-        self.chat_tab.reset_state()
+        self.chat_tab.reset_state(clear_seen=True)
+        self._set_unread_badge(0)
         await self.page.client_storage.remove_async(STORAGE_API_KEY)
+        await self.page.client_storage.remove_async(STORAGE_LAST_SEEN_CHAT_ID)
         self.current_tab = 0
         self._show_login_screen()
 

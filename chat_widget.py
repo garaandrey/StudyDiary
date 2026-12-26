@@ -29,9 +29,9 @@ from PySide6.QtWidgets import (
 from database import StudyDatabase
 
 try:
-    from sound_fx import play_chat_notification_sound
+    from sound_fx import play_icq_message_sound
 except Exception:
-    def play_chat_notification_sound() -> bool:
+    def play_icq_message_sound() -> bool:
         return False
 
 ALLOWED_CHAT_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".jfif", ".webp", ".gif", ".bmp"}
@@ -333,6 +333,7 @@ class FamilyChatPanel(QFrame):
         self._pending_image_bytes: Optional[bytes] = None
         self._pending_image_name: str = "screenshot.png"
         self._pending_image_path: Optional[str] = None
+        self._chat_sound_enabled: bool = self._load_chat_sound_setting()
 
         self.setObjectName("FamilyChatPanel")
         self.setStyleSheet(
@@ -386,6 +387,17 @@ class FamilyChatPanel(QFrame):
         title_col.addWidget(self.sub_lbl)
         h_lay.addLayout(title_col, 1)
 
+        self.sound_btn = QPushButton("🔊")
+        self.sound_btn.setFixedSize(30, 30)
+        self.sound_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sound_btn.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.18); color: #FFFFFF; border: none; "
+            "border-radius: 9px; font-size: 14px; font-weight: 700; }"
+            "QPushButton:hover { background: rgba(255,255,255,0.32); }"
+        )
+        self.sound_btn.clicked.connect(self._toggle_chat_sound)
+        self._update_sound_button_ui()
+
         refresh_btn = QPushButton("↻")
         refresh_btn.setFixedSize(30, 30)
         refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -408,6 +420,7 @@ class FamilyChatPanel(QFrame):
         )
         close_btn.clicked.connect(self.hide)
 
+        h_lay.addWidget(self.sound_btn)
         h_lay.addWidget(refresh_btn)
         h_lay.addWidget(close_btn)
         root.addWidget(header)
@@ -547,6 +560,32 @@ class FamilyChatPanel(QFrame):
     def _set_parent_identity(self, identity: str) -> None:
         self._parent_identity = "mom" if identity == "mom" else "dad"
         self._update_parent_buttons_style()
+        other_msgs = [m for m in self._messages if self._is_message_from_other_side(m)]
+        self._last_seen_other_id = int(other_msgs[-1]["id"]) if other_msgs else 0
+
+    def _load_chat_sound_setting(self) -> bool:
+        try:
+            return self.db.get_setting("chat_sound_enabled", "1") == "1"
+        except Exception:
+            return True
+
+    def _update_sound_button_ui(self) -> None:
+        if not hasattr(self, "sound_btn") or self.sound_btn is None:
+            return
+        if self._chat_sound_enabled:
+            self.sound_btn.setText("🔊")
+            self.sound_btn.setToolTip("Звук чата включён (нажмите, чтобы отключить)")
+        else:
+            self.sound_btn.setText("🔇")
+            self.sound_btn.setToolTip("Звук чата выключен (нажмите, чтобы включить)")
+
+    def _toggle_chat_sound(self) -> None:
+        self._chat_sound_enabled = not self._chat_sound_enabled
+        self._update_sound_button_ui()
+        try:
+            self.db.set_setting("chat_sound_enabled", "1" if self._chat_sound_enabled else "0")
+        except Exception:
+            pass
 
     def _update_parent_buttons_style(self) -> None:
         active_css = (
@@ -647,15 +686,16 @@ class FamilyChatPanel(QFrame):
 
     def _is_message_from_other_side(self, msg: dict[str, Any]) -> bool:
         s_role = str(msg.get("sender_role") or "student")
-        if self._is_admin:
-            return s_role == "student"
-        return s_role in ("mom", "dad")
+        return s_role != self.current_sender_role
 
     def _is_notifications_enabled(self) -> bool:
         try:
             return self.db.get_setting("notifications_enabled", "1") == "1"
         except Exception:
             return True
+
+    def _is_chat_sound_enabled(self) -> bool:
+        return self._chat_sound_enabled and self._is_notifications_enabled()
 
     def poll_messages(self, notify: bool = True) -> None:
         """
@@ -684,8 +724,8 @@ class FamilyChatPanel(QFrame):
         elif latest_other is not None and latest_other_id > int(self._last_seen_other_id or 0):
             self._last_seen_other_id = latest_other_id
             if notify:
-                if self._is_notifications_enabled():
-                    play_chat_notification_sound()
+                if self._is_chat_sound_enabled():
+                    play_icq_message_sound()
                 if not self.isVisible() and self._on_new_remote_message is not None:
                     self._on_new_remote_message(latest_other)
 

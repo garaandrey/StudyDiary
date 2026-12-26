@@ -18,6 +18,7 @@ from api_client import ApiError, DiaryApiClient, extract_safe_filename
 from theme import COLORS, ROLE_META, format_chat_time, is_parent_role
 
 ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".jfif", ".webp", ".gif", ".bmp"}
+STORAGE_LAST_SEEN_CHAT_ID = "last_seen_chat_id"
 
 
 def _build_unique_photo_name(filename: str) -> str:
@@ -81,6 +82,8 @@ class ChatTab:
 
         self._messages: list[dict[str, Any]] = []
         self._last_sig: tuple[int, int, int] = (-1, -1, -1)
+        self._last_seen_chat_id: Optional[int] = None
+        self._seen_loaded: bool = False
         self._pending_file_path: Optional[str] = None
         self._pending_file_name: str = ""
         self._is_active: bool = False
@@ -216,11 +219,44 @@ class ChatTab:
     def set_active(self, active: bool) -> None:
         self._is_active = active
 
-    def reset_state(self) -> None:
+    def reset_state(self, clear_seen: bool = False) -> None:
         self._last_sig = (-1, -1, -1)
         self._messages = []
+        if clear_seen:
+            self._last_seen_chat_id = None
+            self._seen_loaded = False
         self._clear_attachment()
         self._close_viewer()
+
+    async def _ensure_last_seen_loaded(self, max_id: int) -> int:
+        if not self._seen_loaded:
+            self._seen_loaded = True
+            saved_raw = None
+            try:
+                saved_raw = await self.page.client_storage.get_async(STORAGE_LAST_SEEN_CHAT_ID)
+            except Exception:
+                saved_raw = None
+            if saved_raw is None:
+                self._last_seen_chat_id = int(max_id)
+                try:
+                    await self.page.client_storage.set_async(STORAGE_LAST_SEEN_CHAT_ID, self._last_seen_chat_id)
+                except Exception:
+                    pass
+            else:
+                try:
+                    self._last_seen_chat_id = int(saved_raw)
+                except (TypeError, ValueError):
+                    self._last_seen_chat_id = int(max_id)
+        return int(self._last_seen_chat_id or 0)
+
+    async def _save_last_seen_id(self, new_id: int) -> None:
+        target = int(new_id)
+        if self._last_seen_chat_id is None or target > self._last_seen_chat_id:
+            self._last_seen_chat_id = target
+            try:
+                await self.page.client_storage.set_async(STORAGE_LAST_SEEN_CHAT_ID, self._last_seen_chat_id)
+            except Exception:
+                pass
 
     def _pick_photo(self, _e=None) -> None:
         self.file_picker.pick_files(
@@ -330,18 +366,29 @@ class ChatTab:
             return
 
         msgs = list(data.get("messages") or [])
-        unread = int(data.get("unread_count") or 0)
         self._messages = msgs
+        max_id = max((int(m.get("id") or 0) for m in msgs), default=0)
+        last_seen = await self._ensure_last_seen_loaded(max_id)
 
-        if self._is_active and unread > 0:
-            try:
-                await client.mark_chat_read(role=self.reader_role)
-                unread = 0
-            except ApiError:
-                pass
-        self._on_unread_changed(unread)
+        if self._is_active:
+            await self._save_last_seen_id(max_id)
+            if int(data.get("unread_count") or 0) > 0:
+                try:
+                    await client.mark_chat_read(role=self.reader_role)
+                except ApiError:
+                    pass
+            self._on_unread_changed(0)
+        else:
+            cur_role = str(self._get_role() or "student")
+            unread = sum(
+                1
+                for m in msgs
+                if int(m.get("id") or 0) > last_seen
+                and str(m.get("sender_role") or "student") != cur_role
+            )
+            self._on_unread_changed(unread)
 
-        latest_id = int(msgs[-1]["id"]) if msgs else 0
+        latest_id = max_id
         img_cnt = sum(1 for m in msgs if str(m.get("image_filename") or "").strip())
         sig = (len(msgs), latest_id, img_cnt)
         if not force and sig == self._last_sig:

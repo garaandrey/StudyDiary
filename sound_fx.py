@@ -8,18 +8,24 @@ from __future__ import annotations
 
 import io
 import math
+import os
+import secrets
 import struct
 import sys
+import tempfile
 import threading
 import wave
+from pathlib import Path
 from typing import Optional
 
 _SAMPLE_RATE = 44100
+_WAV_CACHE_FILENAME = "study_diary_icq_uhoh_v2.wav"
 _CACHED_ICQ_WAV: Optional[bytes] = None
+_CACHED_WAV_PATH: Optional[Path] = None
 _PLAY_LOCK = threading.Lock()
 
 
-def _envelope(t: float, duration: float, attack: float = 0.012, decay_power: float = 1.35) -> float:
+def _envelope(t: float, duration: float, attack: float = 0.010, decay_power: float = 1.4) -> float:
     """Мягкая огибающая без щелчков: плавная атака и естественное затухание."""
     if duration <= 0.0 or t < 0.0 or t >= duration:
         return 0.0
@@ -34,43 +40,42 @@ def _envelope(t: float, duration: float, attack: float = 0.012, decay_power: flo
 
 def build_icq_uhoh_wav(sample_rate: int = _SAMPLE_RATE) -> bytes:
     """
-    Генерирует в памяти WAV (PCM 16-bit mono) с классическим двухтоновым сигналом «О-Оу!»:
-    - 1-й слог: ~420 Гц, ~110 мс (мягкая синусоида с плавным затуханием)
-    - пауза: 40 мс
-    - 2-й слог: нисходящее скольжение ~330 -> 260 Гц, ~180 мс
+    Генерирует в памяти WAV (PCM 16-bit mono) с узнаваемым двухтональным сигналом ICQ «О-оу»:
+    - 1-й короткий слог «О»: ~110 мс на ~680–720 Гц с мягкой атакой и затуханием;
+    - пауза: ~35 мс;
+    - 2-й более длинный нисходящий слог «оу»: ~240 мс со скольжением от ~660 Гц вниз до ~470 Гц.
     """
-    amplitude = 0.45 * 32767.0
+    amplitude = 0.48 * 32767.0
     samples: list[int] = []
 
-    # 1-й слог: «О» (~420 Гц, 110 мс)
+    # 1-й слог «О»: ~110 мс, 680 -> 720 Гц
     dur1 = 0.110
     n1 = int(sample_rate * dur1)
     phase = 0.0
     for i in range(n1):
         t = i / sample_rate
-        # Лёгкая естественная интонация вверх в самом начале слога (410 -> 425 Гц)
-        freq = 410.0 + 15.0 * (i / max(1, n1 - 1))
+        progress = i / max(1, n1 - 1)
+        freq = 680.0 + 40.0 * progress
         phase += 2.0 * math.pi * freq / sample_rate
-        env = _envelope(t, dur1, attack=0.012, decay_power=1.2)
-        wave_val = 0.92 * math.sin(phase) + 0.08 * math.sin(2.0 * phase)
+        env = _envelope(t, dur1, attack=0.010, decay_power=1.25)
+        wave_val = 0.84 * math.sin(phase) + 0.12 * math.sin(2.0 * phase) + 0.04 * math.sin(3.0 * phase)
         val = int(max(-32767, min(32767, round(amplitude * env * wave_val))))
         samples.append(val)
 
-    # Пауза между слогами: 40 мс
-    n_pause = int(sample_rate * 0.040)
-    samples.extend([0] * n_pause)
+    # Пауза между слогами: ~35 мс
+    samples.extend([0] * int(sample_rate * 0.035))
 
-    # 2-й слог: «Оу!» (нисходящее скольжение 330 -> 260 Гц, 180 мс)
-    dur2 = 0.180
+    # 2-й слог «оу»: ~240 мс, нисходящее скольжение 660 -> 470 Гц
+    dur2 = 0.240
     n2 = int(sample_rate * dur2)
     phase = 0.0
     for i in range(n2):
         t = i / sample_rate
         progress = i / max(1, n2 - 1)
-        freq = 330.0 + (260.0 - 330.0) * (progress ** 0.9)
+        freq = 660.0 + (470.0 - 660.0) * (progress ** 0.85)
         phase += 2.0 * math.pi * freq / sample_rate
-        env = _envelope(t, dur2, attack=0.012, decay_power=1.5)
-        wave_val = 0.92 * math.sin(phase) + 0.08 * math.sin(2.0 * phase)
+        env = _envelope(t, dur2, attack=0.010, decay_power=1.55)
+        wave_val = 0.84 * math.sin(phase) + 0.12 * math.sin(2.0 * phase) + 0.04 * math.sin(3.0 * phase)
         val = int(max(-32767, min(32767, round(amplitude * env * wave_val))))
         samples.append(val)
 
@@ -88,15 +93,45 @@ def build_icq_uhoh_wav(sample_rate: int = _SAMPLE_RATE) -> bytes:
 
 
 def get_icq_uhoh_wav_bytes() -> bytes:
-    """Возвращает кешированный WAV-буфер (безопасен для SND_MEMORY | SND_ASYNC)."""
+    """Возвращает кешированный в памяти WAV-буфер."""
     global _CACHED_ICQ_WAV
     if _CACHED_ICQ_WAV is None:
         _CACHED_ICQ_WAV = build_icq_uhoh_wav()
     return _CACHED_ICQ_WAV
 
 
+def get_icq_uhoh_wav_path() -> Optional[Path]:
+    """Сохраняет WAV-сигнал один раз в кэш-файл во временной папке для SND_FILENAME | SND_ASYNC."""
+    global _CACHED_WAV_PATH
+    wav_bytes = get_icq_uhoh_wav_bytes()
+    if _CACHED_WAV_PATH is not None and _CACHED_WAV_PATH.is_file():
+        try:
+            if _CACHED_WAV_PATH.stat().st_size == len(wav_bytes):
+                return _CACHED_WAV_PATH
+        except OSError:
+            pass
+
+    target = Path(tempfile.gettempdir()) / _WAV_CACHE_FILENAME
+    try:
+        if not target.is_file() or target.stat().st_size != len(wav_bytes):
+            tmp = target.parent / f".{_WAV_CACHE_FILENAME}.{secrets.token_hex(4)}.tmp"
+            try:
+                tmp.write_bytes(wav_bytes)
+                os.replace(tmp, target)
+            finally:
+                if tmp.exists():
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+        _CACHED_WAV_PATH = target
+        return target
+    except OSError:
+        return None
+
+
 def _play_winsound_memory_sync(wav_bytes: bytes) -> None:
-    """Синхронно воспроизводит WAV из памяти внутри фонового потока Windows."""
+    """Резервное воспроизведение из памяти в фоновом потоке, если кэш-файл недоступен."""
     if not _PLAY_LOCK.acquire(blocking=False):
         return
     try:
@@ -109,16 +144,19 @@ def _play_winsound_memory_sync(wav_bytes: bytes) -> None:
         _PLAY_LOCK.release()
 
 
-def play_icq_uhoh_sound() -> bool:
+def play_icq_message_sound() -> bool:
     """
-    Асинхронно воспроизводит фирменный звук чата «О-Оу!».
-    На Windows использует встроенный winsound.PlaySound(..., SND_MEMORY) в фоновом
-    daemon-потоке (т.к. CPython запрещает SND_MEMORY | SND_ASYNC в одном вызове);
-    на других платформах выполняет безопасный фолбэк без ошибок.
+    Асинхронно воспроизводит фирменный звук ICQ «О-оу» без блокировки UI.
+    На Windows использует кэшированный WAV и winsound.PlaySound(..., SND_FILENAME | SND_ASYNC).
     """
     if sys.platform == "win32":
         try:
-            import winsound  # noqa: F401
+            import winsound
+
+            wav_path = get_icq_uhoh_wav_path()
+            if wav_path is not None and wav_path.is_file():
+                winsound.PlaySound(str(wav_path), winsound.SND_FILENAME | winsound.SND_ASYNC)
+                return True
 
             wav_bytes = get_icq_uhoh_wav_bytes()
             threading.Thread(
@@ -142,4 +180,5 @@ def play_icq_uhoh_sound() -> bool:
     return False
 
 
-play_chat_notification_sound = play_icq_uhoh_sound
+play_icq_uhoh_sound = play_icq_message_sound
+play_chat_notification_sound = play_icq_message_sound
