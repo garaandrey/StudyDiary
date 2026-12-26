@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import secrets
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -18,31 +20,46 @@ from theme import COLORS, ROLE_META, format_chat_time, is_parent_role
 ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".jfif", ".webp", ".gif", ".bmp"}
 
 
-def _save_image_to_device_downloads(filename: str, raw_bytes: bytes) -> Path:
-    """Сохраняет изображение в папку Загрузки/Галерея телефона."""
+def _build_unique_photo_name(filename: str) -> str:
+    """Формирует уникальное имя фото, чтобы избежать перезаписи в Android Scoped Storage."""
     safe_name = extract_safe_filename(filename) or "chat_photo.jpg"
+    p = Path(safe_name)
+    suffix = p.suffix.lower() if p.suffix else ".jpg"
+    stem = p.stem[:48] or "chat_photo"
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    return f"{stem}_{stamp}_{secrets.token_hex(2)}{suffix}"
+
+
+def _try_save_image_to_public_dir(unique_name: str, raw_bytes: bytes) -> Optional[Path]:
+    """
+    Пытается сохранить фото под уникальным именем в публичную папку Галереи/Загрузок
+    (без перезаписи существующих файлов). Возвращает Path при успехе или None при
+    ограничении Scoped Storage (Android 11+).
+    """
     candidates = [
-        Path("/storage/emulated/0/Download"),
         Path("/storage/emulated/0/Pictures/StudyDiary"),
+        Path("/storage/emulated/0/Download"),
         Path.home() / "Downloads",
-        Path(tempfile.gettempdir()) / "StudyDiaryDownloads",
     ]
-    last_err: Optional[Exception] = None
     for folder in candidates:
         try:
             folder.mkdir(parents=True, exist_ok=True)
-            dest = folder / safe_name
-            if dest.exists():
-                stem, suffix = dest.stem, dest.suffix
-                idx = 1
-                while (folder / f"{stem}_{idx}{suffix}").exists():
-                    idx += 1
-                dest = folder / f"{stem}_{idx}{suffix}"
-            dest.write_bytes(raw_bytes)
+            dest = folder / unique_name
+            with dest.open("xb") as fh:
+                fh.write(raw_bytes)
             return dest
-        except OSError as exc:
-            last_err = exc
-    raise RuntimeError(f"Не удалось сохранить файл: {last_err}")
+        except OSError:
+            continue
+    return None
+
+
+def _save_image_to_private_dir(unique_name: str, raw_bytes: bytes) -> Path:
+    """Надёжное резервное сохранение во внутренний приватный каталог приложения."""
+    folder = Path(tempfile.gettempdir()) / "StudyDiarySavedPhotos"
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = folder / unique_name
+    dest.write_bytes(raw_bytes)
+    return dest
 
 
 class ChatTab:
@@ -70,6 +87,11 @@ class ChatTab:
 
         self.file_picker = ft.FilePicker(on_result=self._on_file_picked)
         self.page.overlay.append(self.file_picker)
+
+        self._pending_save_bytes: Optional[bytes] = None
+        self._pending_save_name: str = ""
+        self.save_picker = ft.FilePicker(on_result=self._on_save_file_picked)
+        self.page.overlay.append(self.save_picker)
 
         # Полноэкранный просмотр фото поверх всего интерфейса — строго 2 кнопки: «Сохранить» и «Закрыть»
         self._viewer_filename: str = ""
@@ -257,10 +279,46 @@ class ChatTab:
             if not raw:
                 self._notify("Файл недоступен для сохранения.", COLORS["red_fg"])
                 return
-            saved = _save_image_to_device_downloads(self._viewer_filename, raw)
-            self._notify(f"Сохранено: {saved.name}", COLORS["green_fg"])
+            unique_name = _build_unique_photo_name(self._viewer_filename)
+            saved = _try_save_image_to_public_dir(unique_name, raw)
+            if saved is not None:
+                self._notify(f"Сохранено: {saved.name}", COLORS["green_fg"])
+                return
+
+            # Если Android 11+ Scoped Storage запретил прямую запись в общую папку —
+            # открываем системный диалог сохранения FilePicker.save_file
+            self._pending_save_bytes = raw
+            self._pending_save_name = unique_name
+            try:
+                self.save_picker.save_file(
+                    dialog_title="Сохранить фото",
+                    file_name=unique_name,
+                    file_type=ft.FilePickerFileType.IMAGE,
+                )
+            except Exception:
+                fallback = _save_image_to_private_dir(unique_name, raw)
+                self._pending_save_bytes = None
+                self._pending_save_name = ""
+                self._notify(f"Сохранено в памяти приложения: {fallback.name}", COLORS["green_fg"])
         except Exception as exc:
-            self._notify(f"Ошибка сохранения: {exc}", COLORS["red_fg"])
+            self._notify(f"Не удалось сохранить фото: {exc}", COLORS["red_fg"])
+
+    def _on_save_file_picked(self, e: ft.FilePickerResultEvent) -> None:
+        raw = self._pending_save_bytes
+        unique_name = self._pending_save_name or "chat_photo.jpg"
+        self._pending_save_bytes = None
+        self._pending_save_name = ""
+        if not raw:
+            return
+        if not e.path:
+            return
+        try:
+            dest = Path(e.path)
+            dest.write_bytes(raw)
+            self._notify(f"Фото сохранено: {dest.name}", COLORS["green_fg"])
+        except OSError:
+            fallback = _save_image_to_private_dir(unique_name, raw)
+            self._notify(f"Сохранено в памяти приложения: {fallback.name}", COLORS["green_fg"])
 
     async def refresh(self, force: bool = False) -> None:
         client = self._get_client()

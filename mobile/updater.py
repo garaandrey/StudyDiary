@@ -9,8 +9,10 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -67,22 +69,16 @@ def _resolve_apk_download_url(version_info: dict[str, Any]) -> str:
     return urljoin(DEFAULT_SERVER_URL.rstrip("/") + "/", raw_url.lstrip("/"))
 
 
-def _resolve_apk_dest_path() -> Path:
-    """Выбирает доступную папку для скачивания APK (Download или temp)."""
-    candidates = [
-        Path("/storage/emulated/0/Download"),
-        Path(tempfile.gettempdir()),
-    ]
-    for folder in candidates:
-        try:
-            folder.mkdir(parents=True, exist_ok=True)
-            probe = folder / ".study_diary_write_probe"
-            probe.write_bytes(b"ok")
-            probe.unlink(missing_ok=True)
-            return folder / "StudyDiary.apk"
-        except OSError:
-            continue
-    return Path(tempfile.gettempdir()) / "StudyDiary.apk"
+def _resolve_apk_dest_path(remote_version: str = "") -> Path:
+    """
+    Возвращает путь внутри приватной директории приложения (temp/cache),
+    где у приложения всегда есть полные права на запись, переименование и удаление
+    без ограничений Android 11+ Scoped Storage.
+    """
+    safe_ver = re.sub(r"[^0-9A-Za-z._-]+", "_", str(remote_version or "").strip()).strip("._-") or "latest"
+    app_updates_dir = Path(tempfile.gettempdir()) / "study_diary_updates"
+    app_updates_dir.mkdir(parents=True, exist_ok=True)
+    return app_updates_dir / f"StudyDiary_{safe_ver}.apk"
 
 
 async def download_apk_file(
@@ -90,7 +86,7 @@ async def download_apk_file(
     dest_path: Path,
     on_progress: Optional[Callable[[int, int], None]] = None,
 ) -> Path:
-    """Потоково скачивает StudyDiary.apk с обновлением прогресса."""
+    """Потоково скачивает StudyDiary.apk во внутренний каталог приложения с обновлением прогресса."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_path.with_suffix(".apk.part")
     try:
@@ -118,7 +114,11 @@ async def download_apk_file(
             if fh.read(2) != b"PK":
                 raise RuntimeError("Полученный файл не является корректным APK-архивом.")
 
-        os.replace(tmp_path, dest_path)
+        try:
+            os.replace(tmp_path, dest_path)
+        except OSError:
+            shutil.copyfile(tmp_path, dest_path)
+            tmp_path.unlink(missing_ok=True)
         return dest_path
     finally:
         if tmp_path.exists():
@@ -128,8 +128,20 @@ async def download_apk_file(
                 pass
 
 
+async def _launch_url_safe(page: ft.Page, url: str) -> bool:
+    """Безопасно вызывает page.launch_url (совместимо и с sync, и с async реализацией Flet)."""
+    try:
+        res = page.launch_url(url)
+        if inspect.isawaitable(res):
+            await res
+        return True
+    except Exception:
+        return False
+
+
 def _try_android_native_apk_install(apk_path: Path) -> bool:
     """Пытается открыть системный установщик Android для локального APK-файла."""
+    # Вариант 1: Android Intent через FileProvider (pyjnius)
     try:
         from jnius import autoclass  # type: ignore
 
@@ -149,6 +161,17 @@ def _try_android_native_apk_install(apk_path: Path) -> bool:
     except Exception:
         pass
 
+    # Вариант 2: пакет open_file / open_filex (если доступен)
+    try:
+        import open_file  # type: ignore
+
+        if hasattr(open_file, "open"):
+            open_file.open(str(apk_path))
+            return True
+    except Exception:
+        pass
+
+    # Вариант 3: am start (работает на части прошивок/эмуляторов)
     try:
         res = subprocess.run(
             [
@@ -252,7 +275,7 @@ async def check_and_prompt_update(
         status_text.color = "#6229EE"
         page.update()
 
-        dest = _resolve_apk_dest_path()
+        dest = _resolve_apk_dest_path(remote_ver)
         last_pct = {"val": -1}
 
         def _on_prog(downloaded: int, total: int) -> None:
@@ -271,25 +294,50 @@ async def check_and_prompt_update(
         try:
             saved_apk = await download_apk_file(apk_url, dest, on_progress=_on_prog)
             progress_bar.value = 1.0
-            status_text.value = "Запуск установщика Android..."
+            status_text.value = "Запуск системного установщика Android..."
             page.update()
-            if not _try_android_native_apk_install(saved_apk):
-                try:
-                    page.launch_url(apk_url)
-                except Exception:
-                    pass
-                status_text.value = f"APK сохранён: {saved_apk}\nОткройте его в «Загрузках», если установка не началась."
-            else:
+
+            native_ok = False
+            try:
+                native_ok = _try_android_native_apk_install(saved_apk)
+            except Exception:
+                native_ok = False
+
+            if native_ok:
                 status_text.value = "Установщик запущен. Подтвердите установку на экране Android."
-            status_text.color = "#166534"
+                status_text.color = "#166534"
+            else:
+                # Безопасный фолбэк для Android 11+: открываем прямую ссылку APK в системном загрузчике
+                fallback_url = apk_url or MOBILE_APK_URL
+                opened = await _launch_url_safe(page, fallback_url)
+                if opened:
+                    status_text.value = (
+                        "Открыта прямая загрузка StudyDiary.apk в системном загрузчике Android.\n"
+                        "Нажмите на скачанный файл в шторке уведомлений для установки."
+                    )
+                    status_text.color = "#166534"
+                else:
+                    status_text.value = f"Не удалось открыть установщик автоматически.\nСсылка: {fallback_url}"
+                    status_text.color = "#B45309"
+
             later_btn.text = "Закрыть"
             later_btn.disabled = False
             page.update()
         except Exception as exc:
+            # Даже при сбое локального скачивания пробуем открыть прямую ссылку в системном загрузчике
             progress_bar.visible = False
-            status_text.value = f"Ошибка загрузки: {exc}"
-            status_text.color = "#B91C1C"
-            update_btn.disabled = False
+            fallback_url = apk_url or MOBILE_APK_URL
+            opened = await _launch_url_safe(page, fallback_url)
+            if opened:
+                status_text.value = (
+                    "Переключились на системный загрузчик Android для установки StudyDiary.apk."
+                )
+                status_text.color = "#166534"
+                later_btn.text = "Закрыть"
+            else:
+                status_text.value = f"Ошибка загрузки: {exc}"
+                status_text.color = "#B91C1C"
+                update_btn.disabled = False
             later_btn.disabled = False
             page.update()
 
