@@ -227,6 +227,7 @@ def play_icq_message_sound() -> bool:
 
             wav_path = get_icq_uhoh_wav_path()
             if wav_path is not None and wav_path.is_file():
+                winsound.PlaySound(None, winsound.SND_PURGE)
                 winsound.PlaySound(str(wav_path), winsound.SND_FILENAME | winsound.SND_ASYNC)
                 return True
 

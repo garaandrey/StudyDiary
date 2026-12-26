@@ -73,7 +73,11 @@ class StudyDiaryMobileApp:
         self.chat_audio = None
         if _AudioControl is not None:
             try:
-                self.chat_audio = _AudioControl(src="icq_uhoh.wav", autoplay=False)
+                self.chat_audio = _AudioControl(
+                    src="icq_uhoh.wav",
+                    autoplay=False,
+                    on_state_changed=self._on_chat_audio_state_changed,
+                )
                 self.page.overlay.append(self.chat_audio)
             except Exception:
                 self.chat_audio = None
@@ -150,9 +154,22 @@ class StudyDiaryMobileApp:
         except Exception:
             pass
 
+    def _on_chat_audio_state_changed(self, e) -> None:
+        if self.chat_audio is None:
+            return
+        if getattr(e, "data", None) == "completed":
+            try:
+                self.chat_audio.seek(0)
+            except Exception:
+                pass
+
     def _play_chat_sound(self) -> None:
         if self.chat_audio is None:
             return
+        try:
+            self.chat_audio.seek(0)
+        except Exception:
+            pass
         try:
             self.chat_audio.play()
         except Exception:

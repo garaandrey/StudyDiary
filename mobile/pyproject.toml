@@ -1,6 +1,6 @@
 [project]
 name = "diary"
-version = "1.0.13"
+version = "1.0.14"
 description = "Дневник самообучающегося — нативное Android-приложение (Flet)"
 requires-python = ">=3.10"
 dependencies = [

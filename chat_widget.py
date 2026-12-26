@@ -740,7 +740,7 @@ class FamilyChatPanel(QFrame):
         msgs = list(data.get("messages") or [])
         unread = int(data.get("unread_count") or 0)
         other_msgs = [m for m in msgs if self._is_message_from_other_side(m)]
-        latest_other = other_msgs[-1] if other_msgs else None
+        latest_other = max(other_msgs, key=lambda m: int(m.get("id") or 0)) if other_msgs else None
         latest_other_id = int(latest_other["id"]) if latest_other else 0
 
         if not self._initialized_poll:
@@ -782,7 +782,12 @@ class FamilyChatPanel(QFrame):
         msgs = list(data.get("messages") or [])
         unread = int(data.get("unread_count") or 0)
         other_msgs = [m for m in msgs if self._is_message_from_other_side(m)]
-        self._last_seen_other_id = int(other_msgs[-1]["id"]) if other_msgs else 0
+        latest_other = max(other_msgs, key=lambda m: int(m.get("id") or 0)) if other_msgs else None
+        latest_other_id = int(latest_other["id"]) if latest_other else 0
+        if self._initialized_poll and latest_other is not None and latest_other_id > int(self._last_seen_other_id or 0):
+            if self._is_chat_sound_enabled():
+                play_icq_message_sound()
+        self._last_seen_other_id = latest_other_id
         self._initialized_poll = True
         self._messages = msgs
         self._render_messages(msgs, force=True)
