@@ -11,9 +11,9 @@
 from __future__ import annotations
 
 import asyncio
-import base64
+import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import flet as ft
 
@@ -21,8 +21,14 @@ try:
     import flet_audio as fta
 
     _AudioControl = fta.Audio
+    _AudioReleaseMode = getattr(fta, "ReleaseMode", None)
 except Exception:
     _AudioControl = getattr(ft, "Audio", None)
+    _AudioReleaseMode = None
+
+if _AudioReleaseMode is None:
+    _ft_audio_mod = getattr(ft, "audio", None)
+    _AudioReleaseMode = getattr(_ft_audio_mod, "ReleaseMode", None) if _ft_audio_mod is not None else None
 
 from api_client import ApiError, DiaryApiClient
 from theme import COLORS, ROLE_META, role_label
@@ -39,12 +45,18 @@ STORAGE_LAST_SEEN_CHAT_ID = "last_seen_chat_id"
 CHAT_POLL_SECONDS = 4.0
 
 
-def _load_chat_sound_b64() -> Optional[str]:
-    """Читает assets/icq_uhoh.wav в base64 для надёжного воспроизведения в Android APK."""
-    wav_path = Path(__file__).parent / "assets" / "icq_uhoh.wav"
+def _prepare_chat_sound_file() -> Optional[Path]:
+    """Копирует assets/icq_uhoh.wav во внутренний файл приложения для предзагрузки Audio."""
+    src_path = Path(__file__).parent / "assets" / "icq_uhoh.wav"
+    dst_path = Path(tempfile.gettempdir()) / "icq_uhoh.wav"
     try:
-        if wav_path.is_file():
-            return base64.b64encode(wav_path.read_bytes()).decode("ascii")
+        if src_path.is_file():
+            raw = src_path.read_bytes()
+            if not dst_path.is_file() or dst_path.stat().st_size != len(raw):
+                dst_path.write_bytes(raw)
+            return dst_path
+        if dst_path.is_file():
+            return dst_path
     except Exception:
         pass
     return None
@@ -60,11 +72,13 @@ class StudyDiaryMobileApp:
         self.current_tab: int = 0
         self._poll_running: bool = False
         self._unread_count: int = 0
+        self.is_app_resumed: bool = True
 
         self.page.title = "Дневник"
         self.page.theme_mode = ft.ThemeMode.LIGHT
         self.page.bgcolor = COLORS["bg"]
         self.page.padding = 0
+        self.page.on_app_lifecycle_state_change = self._on_app_lifecycle_change
 
         self.coin_pill = ft.Container(
             bgcolor=COLORS["gold_bg"],
@@ -83,7 +97,6 @@ class StudyDiaryMobileApp:
             on_balance_changed=self._set_coin_badge,
             notify=self._notify,
         )
-        self._chat_sound_b64: Optional[str] = _load_chat_sound_b64()
         self.chat_audio = None
 
         self.chat_tab = ChatTab(
@@ -91,7 +104,7 @@ class StudyDiaryMobileApp:
             get_client=lambda: self.client,
             get_role=lambda: self.role,
             on_unread_changed=self._set_unread_badge,
-            on_new_incoming_message=self._play_chat_sound,
+            on_new_incoming_message=self._on_incoming_chat_message,
             notify=self._notify,
         )
         self.shop_tab = ShopTab(
@@ -108,6 +121,7 @@ class StudyDiaryMobileApp:
             on_change_role=self._change_role,
             on_logout=self._logout,
             notify=self._notify,
+            on_test_chat_sound=self.play_chat_sound,
         )
 
         self.tab_body = ft.Container(expand=True, padding=ft.padding.all(10))
@@ -158,56 +172,57 @@ class StudyDiaryMobileApp:
         except Exception:
             pass
 
-    def _ensure_chat_audio(self) -> None:
-        if _AudioControl is None:
+    def _on_app_lifecycle_change(self, e) -> None:
+        lifecycle_enum = getattr(ft, "AppLifecycleState", None)
+        resumed_enum = getattr(lifecycle_enum, "RESUMED", None) if lifecycle_enum is not None else None
+        state = getattr(e, "state", None)
+        if resumed_enum is not None and state is not None:
+            self.is_app_resumed = state == resumed_enum
             return
-        if self.chat_audio is not None:
-            if self.chat_audio not in self.page.overlay:
-                self.page.overlay.append(self.chat_audio)
-                try:
-                    self.page.update()
-                except Exception:
-                    pass
+        raw = str(getattr(e, "data", "") or "").strip().lower()
+        self.is_app_resumed = raw in ("resume", "resumed")
+
+    def _init_chat_audio(self) -> None:
+        if _AudioControl is None or self.chat_audio is not None:
+            return
+        wav_path = _prepare_chat_sound_file()
+        if wav_path is None:
             return
         try:
-            if self._chat_sound_b64:
-                self.chat_audio = _AudioControl(
-                    src_base64=self._chat_sound_b64,
-                    autoplay=False,
-                    on_state_changed=self._on_chat_audio_state_changed,
-                )
-            else:
-                self.chat_audio = _AudioControl(
-                    src="icq_uhoh.wav",
-                    autoplay=False,
-                    on_state_changed=self._on_chat_audio_state_changed,
-                )
+            kwargs: dict[str, Any] = {
+                "src": str(wav_path),
+                "autoplay": False,
+                "volume": 1.0,
+            }
+            if _AudioReleaseMode is not None and hasattr(_AudioReleaseMode, "STOP"):
+                kwargs["release_mode"] = _AudioReleaseMode.STOP
+            self.chat_audio = _AudioControl(**kwargs)
             self.page.overlay.append(self.chat_audio)
             self.page.update()
         except Exception:
             self.chat_audio = None
 
-    def _on_chat_audio_state_changed(self, e) -> None:
+    async def play_chat_sound(self) -> None:
         if self.chat_audio is None:
-            return
-        if getattr(e, "data", None) == "completed":
-            try:
-                self.chat_audio.release()
-            except Exception:
-                pass
-
-    def _play_chat_sound(self) -> None:
-        self._ensure_chat_audio()
+            self._init_chat_audio()
         if self.chat_audio is None:
             return
         try:
-            self.chat_audio.release()
+            self.chat_audio.seek(0)
         except Exception:
             pass
+        await asyncio.sleep(0.05)
         try:
             self.chat_audio.play()
         except Exception:
             pass
+
+    def _on_incoming_chat_message(self) -> None:
+        # Строго 3 условия: приложение активно на экране, открыта НЕ вкладка «Чат»,
+        # и пришло новое сообщение от другого члена семьи (проверено в ChatTab).
+        if not self.is_app_resumed or self.current_tab == 1:
+            return
+        self.page.run_task(self.play_chat_sound)
 
     def _set_unread_badge(self, count: int) -> None:
         self._unread_count = max(0, int(count or 0))
@@ -223,6 +238,8 @@ class StudyDiaryMobileApp:
             pass
 
     async def start(self) -> None:
+        # Предзагрузка звука уведомлений во внутренний файл и память при старте
+        self._init_chat_audio()
         # Проверка обновлений строго при запуске приложения
         self.page.run_task(check_and_prompt_update, self.page, MOBILE_VERSION, False)
 
@@ -403,7 +420,6 @@ class StudyDiaryMobileApp:
         ]
 
         await self._on_nav_change(self.current_tab)
-        self._ensure_chat_audio()
         await self._refresh_coin_badge()
         if not self._poll_running:
             self._poll_running = True

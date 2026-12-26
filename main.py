@@ -14,7 +14,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QIcon, QLinearGradient, QPainter, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -1073,6 +1073,13 @@ class MainWindow(QMainWindow):
                 self.toast.show_message(title, body, duration_ms=6500)
                 if self._tray is not None:
                     self._tray.showMessage(title, body, QSystemTrayIcon.MessageIcon.Information, 6000)
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange:
+            if self.isActiveWindow() and not self.isMinimized():
+                if hasattr(self, "chat_overlay") and self.chat_overlay is not None:
+                    self.chat_overlay.on_window_activated()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

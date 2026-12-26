@@ -284,7 +284,7 @@ class FloatingChatButton(QWidget):
             self.badge_lbl.hide()
             self.fab_btn.setToolTip("Семейный чат")
             return
-        text = "99+" if self._unread_count > 99 else str(self._unread_count)
+        text = "9+" if self._unread_count > 9 else str(self._unread_count)
         self.badge_lbl.setText(text)
         self.badge_lbl.adjustSize()
         w = max(24, self.badge_lbl.width() + 4)
@@ -331,6 +331,7 @@ class FamilyChatPanel(QFrame):
         self._last_rendered_signature: tuple[int, int, int] = (-1, -1, -1)
         self._last_seen_other_id: Optional[int] = None
         self._initialized_poll = False
+        self.unread_count: int = 0
 
         self._pending_image_bytes: Optional[bytes] = None
         self._pending_image_name: str = "screenshot.png"
@@ -573,6 +574,8 @@ class FamilyChatPanel(QFrame):
             self._initialized_poll = False
             self._last_seen_other_id = None
             self._last_rendered_signature = (-1, -1, -1)
+            self.unread_count = 0
+            self._emit_unread_changed()
             if self.isVisible():
                 self.refresh_messages(mark_read=True)
 
@@ -585,7 +588,9 @@ class FamilyChatPanel(QFrame):
             self._parent_identity = "dad"
         self._update_parent_buttons_style()
         other_msgs = [m for m in self._messages if self._is_message_from_other_side(m)]
-        self._last_seen_other_id = int(other_msgs[-1]["id"]) if other_msgs else 0
+        self._last_seen_other_id = max((int(m.get("id") or 0) for m in other_msgs), default=0)
+        if self._is_chat_actively_viewed():
+            self.reset_unread_count()
 
     def _load_chat_sound_setting(self) -> bool:
         try:
@@ -632,7 +637,10 @@ class FamilyChatPanel(QFrame):
             self.reposition()
             self.show()
             self.raise_()
-            self.refresh_messages(mark_read=True)
+            actively_viewed = self._is_chat_actively_viewed()
+            if actively_viewed:
+                self.reset_unread_count()
+            self.refresh_messages(mark_read=actively_viewed)
             self.input_edit.setFocus()
 
     def reposition(self) -> None:
@@ -722,6 +730,33 @@ class FamilyChatPanel(QFrame):
     def _is_chat_sound_enabled(self) -> bool:
         return self._chat_sound_enabled and self._is_notifications_enabled()
 
+    def _is_window_active(self) -> bool:
+        win = self.window()
+        if win is None:
+            return True
+        return bool(win.isVisible() and not win.isMinimized() and win.isActiveWindow())
+
+    def _is_chat_actively_viewed(self) -> bool:
+        return bool(self.isVisible() and self._is_window_active())
+
+    def _emit_unread_changed(self) -> None:
+        if self._on_unread_changed is not None:
+            self._on_unread_changed(self.unread_count)
+
+    def reset_unread_count(self) -> None:
+        self.unread_count = 0
+        self._emit_unread_changed()
+
+    def on_window_activated(self) -> None:
+        """Сбрасывает маркер непрочитанных, если окно активировано с уже открытым чатом."""
+        if self._is_chat_actively_viewed():
+            if self.unread_count > 0:
+                self.reset_unread_count()
+            try:
+                self.db.mark_chat_read(role=self.current_reader_role)
+            except Exception:
+                pass
+
     def poll_messages(self, notify: bool = True) -> None:
         """
         Вызывается по фоновому таймеру MainWindow._on_tick().
@@ -738,35 +773,44 @@ class FamilyChatPanel(QFrame):
             return
 
         msgs = list(data.get("messages") or [])
-        unread = int(data.get("unread_count") or 0)
+        server_unread = int(data.get("unread_count") or 0)
         other_msgs = [m for m in msgs if self._is_message_from_other_side(m)]
         latest_other = max(other_msgs, key=lambda m: int(m.get("id") or 0)) if other_msgs else None
         latest_other_id = int(latest_other["id"]) if latest_other else 0
+        actively_viewed = self._is_chat_actively_viewed()
 
         if not self._initialized_poll:
             self._initialized_poll = True
             self._last_seen_other_id = latest_other_id
-        elif latest_other is not None and latest_other_id > int(self._last_seen_other_id or 0):
-            self._last_seen_other_id = latest_other_id
-            if notify:
-                if self._is_chat_sound_enabled():
-                    play_icq_message_sound()
-                if not self.isVisible() and self._on_new_remote_message is not None:
-                    self._on_new_remote_message(latest_other)
+            self.unread_count = 0
+        else:
+            prev_seen_id = int(self._last_seen_other_id or 0)
+            new_other_msgs = [m for m in other_msgs if int(m.get("id") or 0) > prev_seen_id]
+            if new_other_msgs:
+                self._last_seen_other_id = latest_other_id
+                if actively_viewed:
+                    self.unread_count = 0
+                else:
+                    self.unread_count += len(new_other_msgs)
+                if notify:
+                    if self._is_chat_sound_enabled():
+                        play_icq_message_sound()
+                    if not actively_viewed and self._on_new_remote_message is not None and latest_other is not None:
+                        self._on_new_remote_message(latest_other)
 
         self._messages = msgs
 
         if self.isVisible():
             self._render_messages(msgs)
-            if unread > 0:
-                try:
-                    self.db.mark_chat_read(role=self.current_reader_role)
-                    unread = 0
-                except Exception:
-                    pass
+            if actively_viewed:
+                self.unread_count = 0
+                if server_unread > 0:
+                    try:
+                        self.db.mark_chat_read(role=self.current_reader_role)
+                    except Exception:
+                        pass
 
-        if self._on_unread_changed is not None:
-            self._on_unread_changed(unread)
+        self._emit_unread_changed()
 
     def refresh_messages(self, mark_read: bool = True) -> None:
         try:
@@ -780,27 +824,37 @@ class FamilyChatPanel(QFrame):
             return
 
         msgs = list(data.get("messages") or [])
-        unread = int(data.get("unread_count") or 0)
+        server_unread = int(data.get("unread_count") or 0)
         other_msgs = [m for m in msgs if self._is_message_from_other_side(m)]
         latest_other = max(other_msgs, key=lambda m: int(m.get("id") or 0)) if other_msgs else None
         latest_other_id = int(latest_other["id"]) if latest_other else 0
-        if self._initialized_poll and latest_other is not None and latest_other_id > int(self._last_seen_other_id or 0):
-            if self._is_chat_sound_enabled():
-                play_icq_message_sound()
+        actively_viewed = self._is_chat_actively_viewed()
+
+        if self._initialized_poll:
+            prev_seen_id = int(self._last_seen_other_id or 0)
+            new_other_msgs = [m for m in other_msgs if int(m.get("id") or 0) > prev_seen_id]
+            if new_other_msgs:
+                if self._is_chat_sound_enabled():
+                    play_icq_message_sound()
+                if not actively_viewed:
+                    self.unread_count += len(new_other_msgs)
+        else:
+            self.unread_count = 0
+
         self._last_seen_other_id = latest_other_id
         self._initialized_poll = True
         self._messages = msgs
         self._render_messages(msgs, force=True)
 
-        if mark_read and unread > 0:
-            try:
-                self.db.mark_chat_read(role=self.current_reader_role)
-                unread = 0
-            except Exception:
-                pass
+        if actively_viewed:
+            self.unread_count = 0
+            if mark_read and server_unread > 0:
+                try:
+                    self.db.mark_chat_read(role=self.current_reader_role)
+                except Exception:
+                    pass
 
-        if self._on_unread_changed is not None:
-            self._on_unread_changed(unread)
+        self._emit_unread_changed()
 
     def _send_message(self) -> None:
         text = self.input_edit.toPlainText().strip()
@@ -1007,7 +1061,12 @@ class FamilyChatOverlay:
         if not self.panel.isVisible():
             self.panel.toggle_panel()
         else:
-            self.panel.refresh_messages(mark_read=True)
+            if self.panel._is_chat_actively_viewed():
+                self.panel.reset_unread_count()
+            self.panel.refresh_messages(mark_read=self.panel._is_chat_actively_viewed())
+
+    def on_window_activated(self) -> None:
+        self.panel.on_window_activated()
 
     def reposition(self) -> None:
         self.button.reposition()

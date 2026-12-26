@@ -24,6 +24,7 @@ class ProfileTab:
         on_change_role: Callable[[str], Awaitable[None]],
         on_logout: Callable[[], Awaitable[None]],
         notify: Callable[[str, str], None],
+        on_test_chat_sound: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> None:
         self.page = page
         self._get_client = get_client
@@ -31,9 +32,14 @@ class ProfileTab:
         self._on_change_role = on_change_role
         self._on_logout = on_logout
         self._notify = notify
+        self._on_test_chat_sound = on_test_chat_sound
 
         self.content_col = ft.Column(spacing=12, scroll=ft.ScrollMode.AUTO, expand=True)
         self.root = ft.Container(expand=True, content=self.content_col)
+
+    async def _test_chat_sound(self) -> None:
+        if self._on_test_chat_sound is not None:
+            await self._on_test_chat_sound()
 
     async def refresh(self) -> None:
         client = self._get_client()
@@ -101,14 +107,21 @@ class ProfileTab:
             )
         settings_controls.extend(
             [
+                ft.Text(f"Версия: {MOBILE_VERSION}", size=12.5, color=COLORS["muted"]),
                 ft.Row(
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    wrap=True,
+                    spacing=8,
+                    run_spacing=8,
                     controls=[
-                        ft.Text(f"Версия: {MOBILE_VERSION}", size=12.5, color=COLORS["muted"]),
                         ft.OutlinedButton(
                             "Проверить обновления",
                             icon=ft.Icons.SYSTEM_UPDATE_ALT,
                             on_click=lambda e: self.page.run_task(check_and_prompt_update, self.page, MOBILE_VERSION, True),
+                        ),
+                        ft.OutlinedButton(
+                            "Проверить звук чата",
+                            icon=ft.Icons.VOLUME_UP,
+                            on_click=lambda e: self.page.run_task(self._test_chat_sound),
                         ),
                     ],
                 ),
