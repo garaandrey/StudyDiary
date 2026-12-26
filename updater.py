@@ -119,7 +119,6 @@ def create_windows_update_script(
             f'set "CUR_EXE={cur_str}"',
             f'set "NEW_EXE={new_str}"',
             f'set "APP_DIR={exe_dir_str}"',
-            'set "_MEIPASS2="',
             "",
             "ping 127.0.0.1 -n 3 >nul",
             "",
@@ -136,6 +135,9 @@ def create_windows_update_script(
             "    )",
             ")",
             "",
+            'set "_MEIPASS="',
+            'set "_MEIPASS2="',
+            'set "PYINSTALLER_RESET_ENVIRONMENT=1"',
             'if exist "%CUR_EXE%" (',
             '    start "" /D "%APP_DIR%" "%CUR_EXE%"',
             ")",
@@ -165,7 +167,9 @@ def launch_update_script_and_exit(
     )
 
     clean_env = os.environ.copy()
+    clean_env.pop("_MEIPASS", None)
     clean_env.pop("_MEIPASS2", None)
+    clean_env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
 
     popen_kwargs: dict = {
         "cwd": str(Path(tempfile.gettempdir())),
