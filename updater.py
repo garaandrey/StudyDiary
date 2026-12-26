@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import tempfile
@@ -45,19 +46,48 @@ from version import APP_VERSION
 
 
 def parse_version(raw: str) -> tuple[int, ...]:
-    """Преобразует строку версии ('1.2.3' / 'v1.2.0') в кортеж целых чисел для сравнения."""
-    nums = [int(p) for p in re.findall(r"\d+", str(raw or ""))]
+    """
+    Преобразует строку версии ('1.1.13' / 'v1.1.3') строго в кортеж целых чисел
+    tuple(int(x) for x in v.split('.')) для корректного числового сравнения.
+    """
+    cleaned = str(raw or "").strip().lstrip("vV")
+    if not cleaned:
+        return (0,)
+    parts = [p.strip() for p in cleaned.split(".")]
+    if parts and all(p.isdigit() for p in parts):
+        return tuple(int(x) for x in parts)
+    nums = [int(p) for p in re.findall(r"\d+", cleaned)]
     return tuple(nums) if nums else (0,)
 
 
 def is_newer_version(remote_version: str, current_version: str = APP_VERSION) -> bool:
-    """True, если remote_version строго новее current_version."""
+    """True, если remote_version строго новее current_version (сравнение по кортежам int)."""
     rem = parse_version(remote_version)
     cur = parse_version(current_version)
     max_len = max(len(rem), len(cur))
     rem_pad = rem + (0,) * (max_len - len(rem))
     cur_pad = cur + (0,) * (max_len - len(cur))
     return rem_pad > cur_pad
+
+
+def build_fallback_update_path(exe_dir: Path, remote_version: str) -> Path:
+    """Формирует уникальное имя файла обновления с номером версии (StudyDiary7_update_<ver>.exe)."""
+    safe_ver = re.sub(r"[^0-9A-Za-z._-]+", "_", str(remote_version or "").strip()).strip("._-") or "new"
+    return exe_dir / f"StudyDiary7_update_{safe_ver}.exe"
+
+
+def _clear_stale_update_file(path: Path) -> None:
+    """Снимает атрибут read-only (stat.S_IWRITE) и удаляет старый файл обновления, если он остался."""
+    if not path.exists():
+        return
+    try:
+        os.chmod(path, stat.S_IWRITE)
+    except OSError:
+        pass
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def create_windows_update_script(
@@ -95,6 +125,8 @@ def create_windows_update_script(
             "",
             "set /a MOVE_TRIES=0",
             ":try_replace",
+            'attrib -R "%CUR_EXE%" >nul 2>&1',
+            'attrib -R "%NEW_EXE%" >nul 2>&1',
             'move /Y "%NEW_EXE%" "%CUR_EXE%" >nul 2>&1',
             "if errorlevel 1 (",
             "    set /a MOVE_TRIES+=1",
@@ -187,16 +219,23 @@ class UpdateCheckWorker(QThread):
 
 
 class UpdateDownloadWorker(QThread):
-    """Фоновое потоковое скачивание StudyDiary7_new.exe с прогрессом."""
+    """Фоновое потоковое скачивание нового .exe с прогрессом и защитой от WinError 5."""
 
     progress_changed = Signal(int, int, int)  # (pct, downloaded_bytes, total_bytes)
-    download_finished = Signal(str)          # path to StudyDiary7_new.exe
+    download_finished = Signal(str)          # фактический путь сохранённого .exe
     download_failed = Signal(str)            # error message
 
-    def __init__(self, db: StudyDatabase, dest_path: Path, parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        db: StudyDatabase,
+        dest_path: Path,
+        remote_version: str = "",
+        parent: Optional[QWidget] = None,
+    ) -> None:
         super().__init__(parent)
         self.db = db
-        self.dest_path = dest_path
+        self.dest_path = Path(dest_path)
+        self.remote_version = str(remote_version or "").strip()
 
     def run(self) -> None:
         try:
@@ -204,7 +243,18 @@ class UpdateDownloadWorker(QThread):
                 pct = int((downloaded / total) * 100) if total > 0 else 0
                 self.progress_changed.emit(min(100, pct), downloaded, total)
 
-            saved = self.db.download_client_update(self.dest_path, progress_callback=_on_progress)
+            _clear_stale_update_file(self.dest_path)
+            fallback_dest = build_fallback_update_path(self.dest_path.parent, self.remote_version)
+            _clear_stale_update_file(fallback_dest)
+
+            try:
+                saved = self.db.download_client_update(
+                    self.dest_path,
+                    progress_callback=_on_progress,
+                    fallback_path=fallback_dest,
+                )
+            except TypeError:
+                saved = self.db.download_client_update(self.dest_path, progress_callback=_on_progress)
             self.download_finished.emit(str(saved))
         except Exception as exc:
             self.download_failed.emit(str(exc))
@@ -318,7 +368,12 @@ class UpdateDialog(QDialog):
         self.progress_bar.setRange(0, 0)
         self.progress_bar.show()
 
-        self._dl_worker = UpdateDownloadWorker(self.db, dest, parent=self)
+        self._dl_worker = UpdateDownloadWorker(
+            self.db,
+            dest,
+            remote_version=self.remote_version,
+            parent=self,
+        )
         self._dl_worker.progress_changed.connect(self._on_progress)
         self._dl_worker.download_finished.connect(self._on_finished)
         self._dl_worker.download_failed.connect(self._on_failed)

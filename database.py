@@ -22,7 +22,9 @@ import json
 import os
 import secrets
 import shutil
+import stat
 import sys
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
@@ -1720,13 +1722,36 @@ class StudyDatabase:
         self,
         dest_path: str | Path,
         progress_callback: Any = None,
+        fallback_path: Optional[str | Path] = None,
+        replace_retries: int = 5,
+        replace_delay_sec: float = 0.5,
     ) -> Path:
-        """Потоково скачивает StudyDiary7.exe с /api/client/download с колбэком прогресса."""
+        """
+        Потоково скачивает StudyDiary7.exe с /api/client/download с колбэком прогресса.
+        Устойчиво к блокировкам Windows Defender ([WinError 5]):
+        - перед записью удаляет старый dest_path со сбросом атрибута read-only;
+        - делает 5 повторных попыток os.replace с паузой 0.5 с;
+        - если dest_path всё равно занят, сохраняет файл в fallback_path (уникальное имя с версией).
+        """
         target = Path(dest_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         url = f"{self.base_url}/api/client/download"
         headers = {"X-API-Key": self.api_key} if self.api_key else {}
         tmp_path = target.parent / f".{target.name}.{secrets.token_hex(4)}.tmp"
+
+        def _safe_unlink(p: Path) -> None:
+            if not p.exists():
+                return
+            try:
+                os.chmod(p, stat.S_IWRITE)
+            except OSError:
+                pass
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        _safe_unlink(target)
 
         try:
             with requests.get(
@@ -1751,16 +1776,66 @@ class StudyDatabase:
                         downloaded += len(chunk)
                         if callable(progress_callback):
                             progress_callback(downloaded, total)
+
             if tmp_path.stat().st_size == 0:
                 raise ConnectionError("Скачанный файл обновления пуст.")
-            os.replace(tmp_path, target)
-            return target
+
+            last_perm_err: Optional[OSError] = None
+            max_attempts = max(1, int(replace_retries)) + 1
+            for attempt in range(max_attempts):
+                _safe_unlink(target)
+                try:
+                    os.replace(tmp_path, target)
+                    return target
+                except PermissionError as exc:
+                    last_perm_err = exc
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) in (5, 32):
+                        last_perm_err = exc
+                    else:
+                        raise
+                if attempt < max_attempts - 1:
+                    time.sleep(max(0.05, float(replace_delay_sec)))
+
+            # Если StudyDiary7_new.exe всё ещё занят (например, антивирусом) —
+            # сохраняем под уникальным именем с версией (StudyDiary7_update_<ver>.exe).
+            fb = Path(fallback_path) if fallback_path else (
+                target.parent / f"StudyDiary7_update_{secrets.token_hex(3)}.exe"
+            )
+            if fb.exists():
+                _safe_unlink(fb)
+            if fb.exists():
+                fb = fb.with_name(f"{fb.stem}_{secrets.token_hex(3)}{fb.suffix}")
+
+            for attempt in range(3):
+                try:
+                    os.replace(tmp_path, fb)
+                    return fb
+                except PermissionError as exc:
+                    last_perm_err = exc
+                    if attempt < 2:
+                        time.sleep(max(0.05, float(replace_delay_sec)))
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) in (5, 32):
+                        last_perm_err = exc
+                        if attempt < 2:
+                            time.sleep(max(0.05, float(replace_delay_sec)))
+                    else:
+                        raise
+
+            # Последний резерв: копируем содержимое (чтение часто разрешено даже во время сканирования Defender)
+            try:
+                shutil.copyfile(tmp_path, fb)
+                if fb.is_file() and fb.stat().st_size > 0:
+                    return fb
+            except OSError as exc:
+                last_perm_err = exc
+
+            if last_perm_err is not None:
+                raise last_perm_err
+            raise PermissionError(f"Не удалось сохранить обновление в {target}")
         except requests.RequestException as exc:
             raise ConnectionError(f"Ошибка сети при скачивании обновления: {exc}") from exc
         finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+            _safe_unlink(tmp_path)
 
